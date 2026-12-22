@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""
+Sinhala Studio - Google Drive Cloud Burn Queue Worker
+=====================================================
+Watches the user's OWN Google Drive folder (`SinhalaStudio_CloudRender/jobs/`)
+using Google Drive API v3 (works on Google Colab Free T4 GPU OR on a user's own PC!).
+
+Key properties:
+  - 100% Free using the user's own Google Account (zero shared third-party server).
+  - Instant Pairing QR Code + Copyable `SSCLOUD:...` code in Colab (zero GCP Console setup!).
+  - Updates `worker_heartbeat.json` every 25s so the mobile app shows live GPU status.
+  - Updates `status.json` & overwrites the mobile app's reserved `outputDriveFileId` in
+    `My Drive / SinhalaStudio_Exports/` in-place so strict `drive.file` scope works seamlessly!
+  - Local SSD cache of SHA-256 assets so repeated renders of the same media are near-instant.
+"""
+
+import base64
+import io
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+from burner import burn_manifest, detect_gpu_and_encoder
+
+ROOT_FOLDER_NAME = "SinhalaStudio_CloudRender"
+EXPORTS_FOLDER_NAME = "SinhalaStudio_Exports"
+JOBS_FOLDER_NAME = "jobs"
+CACHE_FOLDER_NAME = "cache"
+HEARTBEAT_FILE_NAME = "worker_heartbeat.json"
+WORKER_VERSION = "1.0.0"
+
+
+class DriveRestClient:
+    """Lightweight Google Drive v3 REST client using an auto-refreshing token provider."""
+
+    def __init__(self, get_token_fn):
+        self._get_token = get_token_fn
+        self.session = requests.Session()
+
+    def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        h = {"Authorization": f"Bearer {self._get_token()}"}
+        if extra:
+            h.update(extra)
+        return h
+
+    def get_about_user(self) -> Dict[str, Any]:
+        r = self.session.get(
+            "https://www.googleapis.com/drive/v3/about",
+            params={"fields": "user(displayName,emailAddress)"},
+            headers=self._headers(),
+            timeout=25,
+        )
+        r.raise_for_status()
+        return r.json().get("user") or {}
+
+    def find_item(self, name: str, parent_id: Optional[str] = None, mime_type: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        safe = name.replace("'", r"\'")
+        parts = [f"name = '{safe}'", "trashed = false"]
+        if parent_id:
+            parts.append(f"'{parent_id}' in parents")
+        else:
+            parts.append("'root' in parents")
+        if mime_type:
+            parts.append(f"mimeType = '{mime_type}'")
+        r = self.session.get(
+            "https://www.googleapis.com/drive/v3/files",
+            params={
+                "q": " and ".join(parts),
+                "fields": "files(id,name,mimeType,webViewLink,size,modifiedTime)",
+                "pageSize": 5,
+                "orderBy": "modifiedTime desc",
+            },
+            headers=self._headers(),
+            timeout=25,
+        )
+        r.raise_for_status()
+        files = r.json().get("files") or []
+        return files[0] if files else None
+
+    def list_children(self, parent_id: str, mime_type: Optional[str] = None, order_by: str = "createdTime asc") -> List[Dict[str, Any]]:
+        parts = [f"'{parent_id}' in parents", "trashed = false"]
+        if mime_type:
+            parts.append(f"mimeType = '{mime_type}'")
+        r = self.session.get(
+            "https://www.googleapis.com/drive/v3/files",
+            params={
+                "q": " and ".join(parts),
+                "fields": "files(id,name,mimeType,webViewLink,size,createdTime,modifiedTime)",
+                "pageSize": 50,
+                "orderBy": order_by,
+            },
+            headers=self._headers(),
+            timeout=25,
+        )
+        r.raise_for_status()
+        return r.json().get("files") or []
+
+    def create_folder(self, name: str, parent_id: Optional[str] = None) -> str:
+        body: Dict[str, Any] = {
+            "name": name,
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+        if parent_id:
+            body["parents"] = [parent_id]
+        r = self.session.post(
+            "https://www.googleapis.com/drive/v3/files",
+            params={"fields": "id"},
+            headers=self._headers({"Content-Type": "application/json"}),
+            json=body,
+            timeout=25,
+        )
+        r.raise_for_status()
+        return r.json()["id"]
+
+    def find_or_create_folder(self, name: str, parent_id: Optional[str] = None) -> str:
+        item = self.find_item(name, parent_id=parent_id, mime_type="application/vnd.google-apps.folder")
+        if item:
+            return item["id"]
+        return self.create_folder(name, parent_id=parent_id)
+
+    def read_json(self, file_id: str) -> Optional[Dict[str, Any]]:
+        if not file_id:
+            return None
+        r = self.session.get(
+            f"https://www.googleapis.com/drive/v3/files/{file_id}",
+            params={"alt": "media"},
+            headers=self._headers(),
+            timeout=30,
+        )
+        if r.status_code != 200 or not r.text.strip():
+            return None
+        try:
+            return r.json()
+        except Exception:
+            return None
+
+    def write_json(self, name: str, parent_id: str, data: Dict[str, Any], file_id: Optional[str] = None) -> str:
+        payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+        if file_id:
+            r = self.session.patch(
+                f"https://www.googleapis.com/upload/drive/v3/files/{file_id}",
+                params={"uploadType": "media", "fields": "id"},
+                headers=self._headers({"Content-Type": "application/json; charset=UTF-8"}),
+                data=payload,
+                timeout=30,
+            )
+            if r.ok:
+                return r.json().get("id", file_id)
+
+        boundary = f"ss_worker_{int(time.time() * 1000)}"
+        meta = json.dumps({"name": name, "parents": [parent_id], "mimeType": "application/json"}).encode("utf-8")
+        body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
+            + meta
+            + f"\r\n--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
+            + payload
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+        r = self.session.post(
+            "https://www.googleapis.com/upload/drive/v3/files",
+            params={"uploadType": "multipart", "fields": "id"},
+            headers=self._headers({"Content-Type": f"multipart/related; boundary={boundary}"}),
+            data=body,
+            timeout=30,
+        )
+        r.raise_for_status()
+        return r.json()["id"]
+
+    def download_file(self, file_id: str, dest_path: str) -> str:
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        tmp_path = dest_path + ".part"
+        with self.session.get(
+            f"https://www.googleapis.com/drive/v3/files/{file_id}",
+            params={"alt": "media"},
+            headers=self._headers(),
+            stream=True,
+            timeout=180,
+        ) as r:
+            r.raise_for_status()
+            with open(tmp_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+        os.replace(tmp_path, dest_path)
+        return dest_path
+
+    def upload_file_resumable(
+        self,
+        local_path: str,
+        file_name: str,
+        parent_id: str,
+        mime_type: str = "video/mp4",
+        existing_file_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Uploads or updates-in-place via Google Drive Resumable Upload API."""
+        total_size = os.path.getsize(local_path)
+        if existing_file_id:
+            init_url = (
+                f"https://www.googleapis.com/upload/drive/v3/files/{existing_file_id}"
+                "?uploadType=resumable&fields=id,name,webViewLink,size"
+            )
+            init_res = self.session.patch(
+                init_url,
+                headers=self._headers({
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "X-Upload-Content-Type": mime_type,
+                    "X-Upload-Content-Length": str(total_size),
+                }),
+                json={"name": file_name, "mimeType": mime_type},
+                timeout=30,
+            )
+        else:
+            init_url = (
+                "https://www.googleapis.com/upload/drive/v3/files"
+                "?uploadType=resumable&fields=id,name,webViewLink,size"
+            )
+            init_res = self.session.post(
+                init_url,
+                headers=self._headers({
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "X-Upload-Content-Type": mime_type,
+                    "X-Upload-Content-Length": str(total_size),
+                }),
+                json={"name": file_name, "parents": [parent_id], "mimeType": mime_type},
+                timeout=30,
+            )
+        init_res.raise_for_status()
+        session_url = init_res.headers.get("Location")
+        if not session_url:
+            raise RuntimeError("Drive resumable upload did not return Location header.")
+
+        chunk_size = 8 * 1024 * 1024  # 8 MB (multiple of 256 KB)
+        with open(local_path, "rb") as f:
+            offset = 0
+            while offset < total_size:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                end = offset + len(chunk) - 1
+                r = self.session.put(
+                    session_url,
+                    headers={
+                        "Content-Length": str(len(chunk)),
+                        "Content-Type": mime_type,
+                        "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                    },
+                    data=chunk,
+                    timeout=180,
+                )
+                offset += len(chunk)
+                if r.status_code in (200, 201):
+                    return r.json()
+                if r.status_code != 308:
+                    r.raise_for_status()
+        raise RuntimeError("Drive resumable upload finished without confirmation.")
+
+
+class CloudDriveQueueWorker:
+    def __init__(
+        self,
+        drive: DriveRestClient,
+        worker_type: str = "colab",
+        colab_url: str = "",
+        local_cache_dir: Optional[str] = None,
+    ):
+        self.drive = drive
+        self.worker_type = worker_type
+        self.colab_url = colab_url
+        self.local_cache_dir = local_cache_dir or os.path.join(tempfile.gettempdir(), "sinhala_studio_asset_cache")
+        os.makedirs(self.local_cache_dir, exist_ok=True)
+
+        self.encoder, self.gpu_label = detect_gpu_and_encoder()
+        self.user_info = self.drive.get_about_user()
+        self.email = str(self.user_info.get("emailAddress") or "")
+
+        self.root_id = self.drive.find_or_create_folder(ROOT_FOLDER_NAME)
+        self.exports_id = self.drive.find_or_create_folder(EXPORTS_FOLDER_NAME)
+        self.jobs_id = self.drive.find_or_create_folder(JOBS_FOLDER_NAME, parent_id=self.root_id)
+        self.cache_id = self.drive.find_or_create_folder(CACHE_FOLDER_NAME, parent_id=self.root_id)
+
+        hb_item = self.drive.find_item(HEARTBEAT_FILE_NAME, parent_id=self.root_id)
+        self.heartbeat_file_id = hb_item["id"] if hb_item else None
+        self.active_job_id = ""
+        self._stop_event = threading.Event()
+
+    def build_pairing_code(self, access_token: str, expires_in: int = 3300) -> str:
+        """Builds a compact `SSCLOUD:<base64url>` pairing payload for QR scan / copy-paste."""
+        payload = {
+            "app": "SinhalaStudioCloud",
+            "v": 1,
+            "token": access_token,
+            "email": self.email,
+            "expiresIn": expires_in,
+            "rootFolderId": self.root_id,
+            "exportsFolderId": self.exports_id,
+            "jobsFolderId": self.jobs_id,
+            "cacheFolderId": self.cache_id,
+            "heartbeatFileId": self.heartbeat_file_id or "",
+            "colabUrl": self.colab_url,
+        }
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return "SSCLOUD:" + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    def write_heartbeat(self, online: bool = True) -> None:
+        data = {
+            "online": online,
+            "updatedAtMs": int(time.time() * 1000),
+            "gpu": self.gpu_label,
+            "encoder": self.encoder,
+            "workerType": self.worker_type,
+            "version": WORKER_VERSION,
+            "hostname": socket.gethostname(),
+            "activeJobId": self.active_job_id,
+        }
+        try:
+            self.heartbeat_file_id = self.drive.write_json(
+                HEARTBEAT_FILE_NAME,
+                self.root_id,
+                data,
+                file_id=self.heartbeat_file_id,
+            )
+        except Exception as e:
+            print(f"[Heartbeat] Warning: {e}")
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self.write_heartbeat(online=True)
+            self._stop_event.wait(25.0)
+
+    def _find_next_queued_job(self) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], str]]:
+        """Returns (manifest, status_data, status_file_id) for the oldest queued job."""
+        folders = self.drive.list_children(
+            self.jobs_id,
+            mime_type="application/vnd.google-apps.folder",
+            order_by="createdTime asc",
+        )
+        for folder in folders:
+            fid = folder["id"]
+            manifest_item = self.drive.find_item("manifest.json", parent_id=fid)
+            if not manifest_item:
+                continue
+            status_item = self.drive.find_item("status.json", parent_id=fid)
+            status_id = status_item["id"] if status_item else ""
+            status_data = self.drive.read_json(status_id) if status_id else {}
+            cur_status = str((status_data or {}).get("status") or "queued").lower()
+            if cur_status in ("queued", "pending"):
+                manifest = self.drive.read_json(manifest_item["id"])
+                if manifest:
+                    return manifest, (status_data or {}), status_id
+        return None
+
+    def _process_job(self, manifest: Dict[str, Any], status_data: Dict[str, Any], status_file_id: str) -> None:
+        job_id = str(manifest.get("jobId") or "job")
+        targets = manifest.get("driveTargets") or {}
+        job_folder_id = str(targets.get("jobFolderId") or "")
+        status_id = str(targets.get("statusFileId") or status_file_id or "")
+        output_file_id = str(targets.get("outputDriveFileId") or "")
+        output_file_name = str(targets.get("outputFileName") or f"{job_id}.mp4")
+        output_web_link = str(targets.get("outputWebViewLink") or "")
+        fmt = str(manifest.get("format") or "mp4").lower()
+        mime_type = "image/gif" if fmt == "gif" else "video/mp4"
+
+        self.active_job_id = job_id
+        print(f"\n🎬 Picked up cloud burn job: {job_id} ({output_file_name})")
+
+        last_status_push = [0.0]
+
+        def update_status(
+            state: str,
+            progress: float,
+            message: str,
+            error: str = "",
+            size_bytes: int = 0,
+            web_link: str = "",
+            force: bool = False,
+        ) -> None:
+            now = time.time()
+            if not force and (now - last_status_push[0]) < 2.2:
+                return
+            last_status_push[0] = now
+            body = {
+                "jobId": job_id,
+                "status": state,
+                "progress": round(max(0.0, min(1.0, progress)), 4),
+                "message": message,
+                "outputFileName": output_file_name,
+                "outputDriveFileId": output_file_id,
+                "outputWebViewLink": web_link or output_web_link,
+                "outputSizeBytes": size_bytes,
+                "error": error,
+                "gpu": self.gpu_label,
+                "updatedAtMs": int(now * 1000),
+            }
+            try:
+                if status_id:
+                    self.drive.write_json("status.json", job_folder_id or self.jobs_id, body, file_id=status_id)
+            except Exception as e:
+                print(f"  [status update note] {e}")
+
+        last_cancel_check = [0.0]
+        cancelled_flag = [False]
+
+        def check_cancelled() -> bool:
+            if cancelled_flag[0]:
+                return True
+            now = time.time()
+            if status_id and (now - last_cancel_check[0]) >= 5.0:
+                last_cancel_check[0] = now
+                cur = self.drive.read_json(status_id)
+                if cur and str(cur.get("status") or "").lower() == "cancelled":
+                    cancelled_flag[0] = True
+            return cancelled_flag[0]
+
+        work_out_dir = tempfile.mkdtemp(prefix=f"ss_out_{job_id}_")
+        try:
+            update_status("running", 0.04, f"Downloading project assets to {self.gpu_label}...", force=True)
+
+            # 1. Fetch deduplicated assets into local NVMe/SSD cache
+            assets_spec = manifest.get("assets") or {}
+            local_assets: Dict[str, str] = {}
+            total_assets = max(1, len(assets_spec))
+            for idx, (akey, info) in enumerate(assets_spec.items()):
+                if check_cancelled():
+                    raise RuntimeError("Job cancelled by user.")
+                cache_name = str(info.get("cacheFileName") or f"{akey}.bin")
+                drive_id = str(info.get("driveFileId") or "")
+                local_path = os.path.join(self.local_cache_dir, cache_name)
+                if not os.path.exists(local_path) or os.path.getsize(local_path) == 0:
+                    if not drive_id:
+                        found = self.drive.find_item(cache_name, parent_id=self.cache_id)
+                        drive_id = found["id"] if found else ""
+                    if drive_id:
+                        orig = str(info.get("originalName") or cache_name)
+                        print(f"  ↓ Downloading asset {idx + 1}/{total_assets}: {orig}")
+                        update_status(
+                            "running",
+                            0.05 + (idx / total_assets) * 0.12,
+                            f"Fetching asset {idx + 1}/{total_assets} ({orig})...",
+                            force=True,
+                        )
+                        self.drive.download_file(drive_id, local_path)
+                if os.path.exists(local_path):
+                    local_assets[akey] = local_path
+
+            # 2. Burn video/GIF with GPU FFmpeg + HarfBuzz Sinhala overlays
+            local_out = os.path.join(work_out_dir, output_file_name)
+            result = burn_manifest(
+                manifest=manifest,
+                asset_paths=local_assets,
+                output_path=local_out,
+                on_progress=lambda p, msg: update_status("running", 0.18 + p * 0.72, msg),
+                is_cancelled=check_cancelled,
+            )
+
+            # 3. Upload rendered video directly into My Drive / SinhalaStudio_Exports/<output_file_name>
+            #    Overwrites the pre-created outputDriveFileId in-place so mobile drive.file scope can read/download it!
+            size_mb = result["sizeBytes"] / (1024 * 1024)
+            print(f"  ↑ Saving {output_file_name} ({size_mb:.1f} MB) to Google Drive (SinhalaStudio_Exports)...")
+            update_status(
+                "running",
+                0.92,
+                f"Saving final {fmt.upper()} ({size_mb:.1f} MB) to Google Drive...",
+                force=True,
+            )
+            uploaded = self.drive.upload_file_resumable(
+                local_path=local_out,
+                file_name=output_file_name,
+                parent_id=self.exports_id,
+                mime_type=mime_type,
+                existing_file_id=output_file_id or None,
+            )
+            final_id = str(uploaded.get("id") or output_file_id)
+            final_link = str(
+                uploaded.get("webViewLink")
+                or (f"https://drive.google.com/file/d/{final_id}/view" if final_id else output_web_link)
+            )
+            output_file_id = final_id
+            output_web_link = final_link
+
+            update_status(
+                "completed",
+                1.0,
+                f"Saved in Google Drive! ({size_mb:.1f} MB • {result['elapsedSec']}s on {self.gpu_label})",
+                size_bytes=result["sizeBytes"],
+                web_link=final_link,
+                force=True,
+            )
+            print(f"✅ Completed {job_id}! Drive link: {final_link}")
+        except Exception as e:
+            err_msg = str(e)
+            if "cancelled" in err_msg.lower():
+                print(f"⏹ Job {job_id} cancelled by user.")
+                update_status("cancelled", 0.0, "Cancelled by user.", force=True)
+            else:
+                print(f"❌ Job {job_id} failed: {err_msg}")
+                update_status("failed", 0.0, f"Cloud burn failed: {err_msg[:180]}", error=err_msg, force=True)
+        finally:
+            self.active_job_id = ""
+            shutil.rmtree(work_out_dir, ignore_errors=True)
+
+    def run_forever(self, poll_interval_sec: float = 3.5) -> None:
+        self.write_heartbeat(online=True)
+        hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        hb_thread.start()
+        print(f"\n🚀 Sinhala Studio Cloud Burner READY!")
+        print(f"   Account : {self.email or 'Google Drive'}")
+        print(f"   Engine  : {self.gpu_label}")
+        print(f"   Exports : My Drive / {EXPORTS_FOLDER_NAME}/")
+        print(f"   Queue   : Watching My Drive / {ROOT_FOLDER_NAME}/{JOBS_FOLDER_NAME}/ every {poll_interval_sec}s...\n")
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    found = self._find_next_queued_job()
+                    if found:
+                        manifest, status_data, status_id = found
+                        self._process_job(manifest, status_data, status_id)
+                        continue
+                except Exception as e:
+                    print(f"[Queue Poll] Retrying after error: {e}")
+                time.sleep(poll_interval_sec)
+        except KeyboardInterrupt:
+            print("\nStopping Sinhala Studio Cloud Burner...")
+        finally:
+            self._stop_event.set()
+            self.write_heartbeat(online=False)
+
+
+def start_in_colab(colab_url: str = "") -> None:
+    """One-call entry point designed for Google Colab notebooks."""
+    import google.auth
+    from google.auth.transport.requests import Request
+    from google.colab import auth as colab_auth
+
+    print("🔐 Signing in to your Google Account for Google Drive Queue...")
+    colab_auth.authenticate_user()
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive"])
+
+    def get_fresh_token() -> str:
+        if not creds.valid or creds.expired:
+            creds.refresh(Request())
+        return creds.token
+
+    token = get_fresh_token()
+    drive = DriveRestClient(get_fresh_token)
+    worker = CloudDriveQueueWorker(
+        drive=drive,
+        worker_type="colab",
+        colab_url=colab_url,
+    )
+    worker.write_heartbeat(online=True)
+
+    pairing_code = worker.build_pairing_code(token, expires_in=3300)
+
+    # Display crisp QR code + copyable pairing text inside Colab output
+    try:
+        import qrcode
+        from IPython.display import HTML, display
+
+        qr = qrcode.QRCode(box_size=6, border=2)
+        qr.add_data(pairing_code)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        html = f"""
+        <div style="background:#0f172a;color:#f8fafc;padding:18px;border-radius:16px;
+                    border:2px solid #10b981;max-width:560px;font-family:sans-serif;">
+          <h3 style="margin:0 0 8px 0;color:#fbe35f;">🚀 Sinhala Studio Cloud GPU Burner Ready!</h3>
+          <div style="font-size:13px;color:#cbd5e1;margin-bottom:12px;">
+            <b>Engine:</b> {worker.gpu_label} &nbsp;|&nbsp; <b>Account:</b> {worker.email}<br/>
+            <b>Saved Videos Folder:</b> My Drive / {EXPORTS_FOLDER_NAME}/
+          </div>
+          <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
+            <img src="data:image/png;base64,{b64_png}" style="width:190px;height:190px;border-radius:10px;background:#fff;padding:6px;"/>
+            <div style="flex:1;min-width:220px;font-size:12.5px;line-height:1.5;color:#e2e8f0;">
+              <b>Step 1:</b> Open <b>Sinhala Studio</b> on your phone.<br/>
+              <b>Step 2:</b> Tap <b>Export → Cloud GPU → Scan Colab QR</b> (or paste the code below if using Chrome on the same phone).<br/>
+              <b>Step 3:</b> Burn as many videos as you want during this session — choose <b>Save to Google Drive</b> or <b>Save to Gallery</b>!
+            </div>
+          </div>
+          <div style="margin-top:12px;">
+            <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">Or copy this pairing code (for same-phone Chrome):</div>
+            <textarea readonly onclick="this.select()" style="width:100%;height:58px;background:#020617;color:#38bdf8;
+                      border:1px solid #334155;border-radius:8px;padding:6px;font-size:11px;font-family:monospace;">{pairing_code}</textarea>
+          </div>
+        </div>
+        """
+        display(HTML(html))
+    except Exception:
+        print("\n=== PAIR IN SINHALA STUDIO MOBILE APP ===")
+        print(pairing_code)
+        print("=========================================\n")
+
+    worker.run_forever()
+
+
+if __name__ == "__main__":
+    print("Run via Google Colab (`start_in_colab()`) or `run_pc_cloud_worker.py`.")
