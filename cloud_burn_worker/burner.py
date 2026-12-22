@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
 """
-Sinhala Studio - Cloud GPU Video & GIF Burner Engine
-====================================================
+Sinhala Studio - Cloud GPU Video & GIF Burner Engine (Full Mobile WYSIWYG Parity)
+=================================================================================
 Renders a Sinhala Studio `manifest.json` + deduplicated media/font assets into a
 high-quality H.264 MP4 (NVIDIA NVENC / Intel QSV / AMD AMF / libx264) or Animated GIF.
 
-Features supported:
-  - Base video, multi-clip video timeline, edited/split background video segments
-    (trim, speed, crop/aspect, rotate, flip, loop, fade, dim), photo slideshows, and gradients
-  - Multi-video Picture-in-Picture (PIP) overlays (trim, speed, crop, scale, rotation,
-    opacity, colorkey chroma key, start/end timing)
-  - Color grading (brightness, contrast, saturation, warmth, tint, vignette, fade)
-  - Audio Studio multi-track mixing (base audio, BG video volume/mute, PIP audio,
-    extra Audio Studio clips with trim/delay/speed/fade/EQ)
-  - HarfBuzz-shaped Sinhala captions & secondary subtitles (uploaded custom .ttf/.otf fonts,
-    multi-stroke outlines, neon glow, background pill box, karaoke word highlight,
-    grapheme/letter reveal, pop/bounce/fade/slide/wave animations, color wave)
-  - Image overlays, Canva shapes, overlay texts, and animated visual FX
-  - Single-pass FFmpeg pipe compositing with static-frame caching for high GPU speed
+Matches Sinhala Studio Mobile's exact `buildNativeSceneSpec()` + `NativeSceneOverlayRenderer.kt`
+schema 1:1:
+  - Unified `layerOrder` (`effect_layer`, `shape:*`, `media:*`, `text:*`, `captions_layer`, `subtitles_layer`)
+  - HarfBuzz-shaped Sinhala captions & secondary subtitles (`animType`, `animPattern`,
+    `textColorArgb`, `strokeColorArgb`, `outlineStyle`, `glowStyle`, `colorWaveId`,
+    `graphemeSteps`, word-level karaoke/highlight/underline/box/jump/reveal animations)
+  - Overlay images (`scale`, `rotationDeg`, `flipHorizontal`, `flipVertical`, `isCircle`,
+    `borderRadius`, `cropLeft/Top/Right/Bottom`, `chromaKeyColorArgb`, `maskShape`,
+    `photoEffect`, `stylePreset`, and all 21 `ElementAnimationType` animations)
+  - Overlay shapes (`width`, `height`, `type`, `vectorSpec.layers`, `badgeText`, gradients,
+    `rotationDeg`, `flipHorizontal/Vertical`, `animationType`, `stylePreset`)
+  - Background photo animations (`bgPhotoAnimation`), photo FX (`bgPhotoEffect`), & frames (`bgPhotoStyle`)
+  - Edited/split background video segments & multi-clip timelines (`*Us` microsecond keys,
+    crop, rotate, flip, speed, volume/mute, loop, fade) + Multi-video PIP overlays
+  - All mobile visual effects (`loveEffect`, `heartEffect`, `sadEffect`, `happyEffect`,
+    `rainingEffect`, `lightningEffect`, `snowfall`, `musicEffect`, `cyberGlitch`, `cinemaBars`,
+    `vhsRetro`, `neonFrame`, `sparkleBokeh`, `matrixRain`, `sakuraPetals`, `starfieldWarp`, etc.)
+  - Full Color Grading + Audio Studio multi-track mixing
 """
 
 import colorsys
-import hashlib
 import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -33,7 +38,12 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, features as pil_features
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, features as pil_features
+
+try:
+    import numpy as np
+except Exception:
+    np = None
 
 ProgressCb = Optional[Callable[[float, str], None]]
 CancelCb = Optional[Callable[[], bool]]
@@ -66,7 +76,6 @@ def detect_gpu_and_encoder(ffmpeg_bin: str = "ffmpeg") -> Tuple[str, str]:
         pass
 
     if gpu_name and "h264_nvenc" in encoders_txt:
-        # Quick functional probe to make sure NVENC driver is usable in this container
         try:
             probe = subprocess.run(
                 [
@@ -122,6 +131,37 @@ def _rgb_hex(rgba: Tuple[int, int, int, int]) -> str:
 
 def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
+
+
+def _hash_f(seed: float) -> float:
+    x = math.sin(seed * 127.1 + 311.7) * 43758.5453123
+    return x - math.floor(x)
+
+
+def _aligned_center(norm: float, parent_dim: float, child_dim: float) -> float:
+    """Exact Flutter Align(Alignment(norm * 2 - 1, ...)) center coordinate."""
+    n = _clamp(float(norm), 0.0, 1.0)
+    top_left = n * (parent_dim - child_dim)
+    return top_left + child_dim * 0.5
+
+
+def _seconds_from_spec(d: Dict[str, Any], us_key: str, ms_key: str, sec_key: str, default: float = 0.0) -> float:
+    if d.get(us_key) is not None:
+        try:
+            return float(d[us_key]) / 1_000_000.0
+        except Exception:
+            pass
+    if d.get(ms_key) is not None:
+        try:
+            return float(d[ms_key]) / 1000.0
+        except Exception:
+            pass
+    if d.get(sec_key) is not None:
+        try:
+            return float(d[sec_key])
+        except Exception:
+            pass
+    return default
 
 
 def _has_audio_stream(path: str, ffprobe_bin: str = "ffprobe") -> bool:
@@ -193,13 +233,449 @@ def _find_fallback_sinhala_font() -> Optional[str]:
     return None
 
 
+def _compute_element_anim_state(
+    anim_type: str,
+    t_sec: float,
+    start_sec: float,
+    speed: float,
+    ref_w: float,
+    ref_h: float,
+    ui_scale: float,
+) -> Tuple[float, float, float, float, float, float]:
+    """
+    Exact Python port of NativeSceneOverlayRenderer.kt's `computeElementAnimTransform`:
+    Returns (alpha, scale_x, scale_y, dx_px, dy_px, rot_deg).
+    """
+    atype = (anim_type or "none").strip()
+    if not atype or atype == "none":
+        return 1.0, 1.0, 1.0, 0.0, 0.0, 0.0
+
+    spd = _clamp(float(speed or 1.0), 0.25, 3.0)
+    t = max(0.0, (t_sec - start_sec) * spd)
+    dur = 0.65
+    p = _clamp(t / dur, 0.0, 1.0)
+    ease_cubic = 1.0 - (1.0 - p) ** 3
+    c1 = 1.70158
+    c3 = c1 + 1.0
+    ease_back = 1.0 + c3 * ((p - 1.0) ** 3) + c1 * ((p - 1.0) ** 2)
+
+    # Bounce-out curve
+    x = p
+    n1, d1 = 7.5625, 2.75
+    if x < 1.0 / d1:
+        bounce_out = n1 * x * x
+    elif x < 2.0 / d1:
+        x -= 1.5 / d1
+        bounce_out = n1 * x * x + 0.75
+    elif x < 2.5 / d1:
+        x -= 2.25 / d1
+        bounce_out = n1 * x * x + 0.9375
+    else:
+        x -= 2.625 / d1
+        bounce_out = n1 * x * x + 0.984375
+
+    alpha, sx, sy, dx, dy, rot = 1.0, 1.0, 1.0, 0.0, 0.0, 0.0
+
+    if atype == "fadeIn":
+        alpha = ease_cubic
+    elif atype == "popIn":
+        sc = _clamp(0.18 + 0.82 * ease_back, 0.1, 1.35)
+        sx = sy = sc
+        alpha = ease_cubic
+    elif atype == "zoomIn":
+        sc = 0.45 + 0.55 * ease_cubic
+        sx = sy = sc
+        alpha = ease_cubic
+    elif atype == "zoomOut":
+        sc = 1.65 - 0.65 * ease_cubic
+        sx = sy = sc
+        alpha = ease_cubic
+    elif atype == "slideUp":
+        dy = ref_h * 0.48 * (1.0 - ease_cubic)
+        alpha = ease_cubic
+    elif atype == "slideDown":
+        dy = -ref_h * 0.48 * (1.0 - ease_cubic)
+        alpha = ease_cubic
+    elif atype == "slideLeft":
+        dx = ref_w * 0.55 * (1.0 - ease_cubic)
+        alpha = ease_cubic
+    elif atype == "slideRight":
+        dx = -ref_w * 0.55 * (1.0 - ease_cubic)
+        alpha = ease_cubic
+    elif atype == "bounceDrop":
+        dy = -ref_h * 0.42 * (1.0 - bounce_out)
+        sx = sy = 0.8 + 0.2 * bounce_out
+        alpha = _clamp(p * 3.0, 0.0, 1.0)
+    elif atype == "rotateIn":
+        sc = _clamp(0.4 + 0.6 * ease_back, 0.1, 1.25)
+        sx = sy = sc
+        rot = math.degrees((1.0 - ease_back) * -0.95)
+        alpha = ease_cubic
+    elif atype == "flip3D":
+        sx = _clamp(0.06 + 0.94 * ease_back, 0.06, 1.15)
+        alpha = ease_cubic
+    elif atype == "floatDrift":
+        dy = math.sin(t * 2.4) * 7.5 * ui_scale
+        rot = math.degrees(math.sin(t * 1.6) * 0.045)
+    elif atype == "pulseBeat":
+        sc = 1.0 + 0.11 * ((1.0 - ((t * 1.9) % 1.0)) ** 4.0)
+        sx = sy = sc
+    elif atype == "slowSpin":
+        rot = math.degrees((t * 1.15) % math.tau)
+    elif atype == "pendulumSwing":
+        rot = math.degrees(math.sin(t * 2.8) * 0.17)
+    elif atype == "jellyWobble":
+        wv = math.sin(t * 6.0)
+        sx = 1.0 + 0.08 * wv
+        sy = 1.0 - 0.08 * wv
+    elif atype == "shakeJitter":
+        if math.sin(t * 3.8) > 0.35:
+            dx = math.sin(t * 58.0) * 4.5 * ui_scale
+            dy = math.cos(t * 51.0) * 3.0 * ui_scale
+            rot = math.degrees(math.sin(t * 43.0) * 0.04)
+    elif atype == "glitchFlicker":
+        if math.sin(t * 24.0) > 0.72:
+            dx = math.sin(t * 97.0) * 6.5 * ui_scale
+            alpha = 0.65
+    elif atype == "heartbeat":
+        cyc = (t * 1.35) % 1.0
+        if cyc < 0.14:
+            pulse = math.sin((cyc / 0.14) * math.pi)
+        elif 0.20 <= cyc < 0.34:
+            pulse = 0.75 * math.sin(((cyc - 0.20) / 0.14) * math.pi)
+        else:
+            pulse = 0.0
+        sx = sy = 1.0 + 0.12 * pulse
+    elif atype == "kenBurnsZoom":
+        sc = 1.0 + 0.16 * (0.5 - 0.5 * math.cos(t * 0.45))
+        sx = sy = sc
+        dx = math.sin(t * 0.35) * ref_w * 0.035
+        dy = math.cos(t * 0.28) * ref_h * 0.025
+    elif atype == "orbitDrift":
+        dx = math.cos(t * 2.1) * 8.0 * ui_scale
+        dy = math.sin(t * 2.1) * 6.0 * ui_scale
+
+    return _clamp(alpha, 0.0, 1.0), sx, sy, dx, dy, rot
+
+
+def _apply_chroma_key_rgba(
+    img: Image.Image,
+    key_rgba: Tuple[int, int, int, int],
+    intensity: float,
+    spill: float,
+) -> Image.Image:
+    """Fast chroma-key removal with smooth edge alpha & spill suppression."""
+    im = img.convert("RGBA")
+    if np is None:
+        return im
+    arr = np.asarray(im, dtype=np.float32).copy()
+    r, g, b, a = arr[..., 0], arr[..., 1], arr[..., 2], arr[..., 3]
+    kr, kg, kb = float(key_rgba[0]), float(key_rgba[1]), float(key_rgba[2])
+
+    # YCbCr chroma distance (matches Android 3-pass chroma key closely!)
+    def to_cbcr(rr, gg, bb):
+        cb = -0.168736 * rr - 0.331264 * gg + 0.5 * bb
+        cr = 0.5 * rr - 0.418688 * gg - 0.081312 * bb
+        return cb, cr
+
+    cb, cr = to_cbcr(r, g, b)
+    kcb, kcr = to_cbcr(kr, kg, kb)
+    dist = np.sqrt((cb - kcb) ** 2 + (cr - kcr) ** 2) / 181.0
+
+    thresh = _clamp(0.10 + float(intensity) * 0.45, 0.05, 0.72)
+    soft = max(0.05, thresh * 0.38)
+    mask = np.clip((dist - thresh) / soft, 0.0, 1.0)
+    arr[..., 3] = a * mask
+
+    # Spill suppression on semi-transparent edges
+    if spill > 0.05 and kg >= kr and kg >= kb:
+        sp = _clamp(float(spill), 0.0, 1.0)
+        avg_rb = 0.5 * (r + b)
+        excess = np.maximum(0.0, g - avg_rb)
+        arr[..., 1] = np.clip(g - excess * sp * (1.0 - mask * 0.65), 0.0, 255.0)
+
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGBA")
+
+
+def _apply_photo_effect_image(img: Image.Image, effect: str, intensity: float, t_sec: float) -> Image.Image:
+    """Applies pixel-level PhotoEffectType transforms (blur, mosaic, oldPhoto, negative, rgbSplit, etc.)."""
+    fx = (effect or "none").strip()
+    k = _clamp(float(intensity or 0.7), 0.0, 1.0)
+    if fx in ("", "none") or k <= 0.02:
+        return img
+
+    im = img.convert("RGBA")
+    r, g, b, a = im.split()
+    rgb = Image.merge("RGB", (r, g, b))
+
+    if fx == "softBlur":
+        rad = max(1.0, 10.0 * k)
+        return im.filter(ImageFilter.GaussianBlur(radius=rad))
+    if fx == "motionBlur":
+        rad = max(1.0, 7.0 * k)
+        return im.filter(ImageFilter.GaussianBlur(radius=rad))
+    if fx in ("mosaicSquare", "mosaicDots"):
+        w, h = im.size
+        blk = max(4, int(round(4 + 22 * k)))
+        small = im.resize((max(1, w // blk), max(1, h // blk)), Image.NEAREST)
+        return small.resize((w, h), Image.NEAREST)
+    if fx == "punkNegative":
+        inv_rgb = ImageOps.invert(rgb)
+        out_rgb = Image.blend(rgb, inv_rgb, k)
+        return Image.merge("RGBA", (*out_rgb.split(), a))
+    if fx == "oldPhoto":
+        gray = ImageOps.grayscale(rgb)
+        sepia = ImageOps.colorize(gray, black="#2A1B0E", white="#F6E5C6")
+        out_rgb = Image.blend(rgb, sepia, k * 0.92)
+        return Image.merge("RGBA", (*out_rgb.split(), a))
+    if fx == "lomoRetro":
+        out_rgb = ImageEnhance.Contrast(rgb).enhance(1.0 + 0.35 * k)
+        out_rgb = ImageEnhance.Color(out_rgb).enhance(1.0 + 0.30 * k)
+        return Image.merge("RGBA", (*out_rgb.split(), a))
+    if fx == "stylizeSketch":
+        edges = ImageOps.invert(rgb.filter(ImageFilter.CONTOUR))
+        out_rgb = Image.blend(rgb, edges, k * 0.85)
+        return Image.merge("RGBA", (*out_rgb.split(), a))
+    if fx in ("rgbSplit", "punkGlitch", "badTv"):
+        shift = max(2, int(round((6 + 14 * k) * (0.7 + 0.5 * abs(math.sin(t_sec * 9.0))))))
+        r_ch = ImageChops.offset(r, shift, 0)
+        b_ch = ImageChops.offset(b, -shift, 0)
+        return Image.merge("RGBA", (r_ch, g, b_ch, a))
+    if fx == "glowPurple":
+        tint = Image.new("RGB", rgb.size, (168, 85, 247))
+        out_rgb = Image.blend(rgb, tint, 0.25 * k)
+        return Image.merge("RGBA", (*out_rgb.split(), a))
+    if fx == "punkRainbow":
+        hue = (t_sec * 0.25) % 1.0
+        cr, cg, cb = colorsys.hsv_to_rgb(hue, 0.85, 1.0)
+        tint = Image.new("RGB", rgb.size, (int(cr * 255), int(cg * 255), int(cb * 255)))
+        out_rgb = Image.blend(rgb, tint, 0.28 * k)
+        return Image.merge("RGBA", (*out_rgb.split(), a))
+    return im
+
+
+def _draw_photo_effect_overlay(
+    layer: Image.Image,
+    rect: Tuple[int, int, int, int],
+    effect: str,
+    intensity: float,
+    t_sec: float,
+    ui_scale: float,
+) -> None:
+    """Draws luminous/particle PhotoEffectType overlays (blingStars, faculaBokeh, faculaHeart, prismLight, neonSpiral, etc.)."""
+    fx = (effect or "none").strip()
+    k = _clamp(float(intensity or 0.7), 0.0, 1.0)
+    if fx in ("", "none") or k <= 0.02:
+        return
+    x0, y0, x1, y1 = rect
+    w = max(1, x1 - x0)
+    h = max(1, y1 - y0)
+    d = ImageDraw.Draw(layer)
+
+    if fx in ("blingStars", "pearlGlow", "vibeCelebrate"):
+        cnt = int(12 + 16 * k)
+        for i in range(cnt):
+            px = x0 + _hash_f(i * 19.3) * w
+            py = y0 + _hash_f(i * 41.7) * h
+            tw = 0.4 + 0.6 * (0.5 + 0.5 * math.sin(t_sec * 4.5 + i * 1.7))
+            sz = (4.0 + (i % 5) * 2.5) * ui_scale * (0.6 + 0.5 * k)
+            al = int(_clamp(235 * k * tw, 30, 245))
+            col = (255, 250, 210, al) if fx != "vibeCelebrate" else (
+                *[int(c * 255) for c in colorsys.hsv_to_rgb(_hash_f(i * 7.1), 0.9, 1.0)], al
+            )
+            d.line((px - sz, py, px + sz, py), fill=col, width=max(1, int(1.8 * ui_scale)))
+            d.line((px, py - sz, px, py + sz), fill=col, width=max(1, int(1.8 * ui_scale)))
+            d.ellipse((px - sz * 0.35, py - sz * 0.35, px + sz * 0.35, py + sz * 0.35), fill=(255, 255, 255, al))
+    elif fx in ("faculaBokeh", "faculaHeart"):
+        cnt = int(10 + 12 * k)
+        for i in range(cnt):
+            px = x0 + ((_hash_f(i * 13.1) + math.sin(t_sec * 0.7 + i) * 0.03) % 1.0) * w
+            py = y0 + ((_hash_f(i * 29.7) - t_sec * 0.05) % 1.0) * h
+            rad = (8.0 + (i % 4) * 5.0) * ui_scale * (0.7 + 0.5 * k)
+            al = int(_clamp(115 * k * (0.5 + 0.5 * math.sin(t_sec * 2.5 + i)), 20, 145))
+            col = (255, 110, 175, al) if fx == "faculaHeart" else (255, 235, 180, al)
+            d.ellipse((px - rad, py - rad, px + rad, py + rad), fill=col)
+    elif fx in ("prismLight", "lensLight", "lightLeaks", "sunlight"):
+        al = int(_clamp(95 * k, 15, 130))
+        shift = int(math.sin(t_sec * 1.1) * w * 0.08)
+        d.ellipse((x0 - w * 0.25 + shift, y0 - h * 0.2, x0 + w * 0.55 + shift, y0 + h * 0.55), fill=(255, 180, 90, al))
+        if fx == "prismLight":
+            d.ellipse((x1 - w * 0.55 - shift, y1 - h * 0.55, x1 + w * 0.25 - shift, y1 + h * 0.2), fill=(90, 210, 255, al))
+    elif fx == "neonSpiral":
+        cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        rx, ry = w * 0.42, h * 0.36
+        pts = []
+        for i in range(60):
+            ang = i * 0.25 + t_sec * 2.0
+            frac = i / 60.0
+            pts.append((cx + math.cos(ang) * rx * frac, cy + math.sin(ang) * ry * frac))
+        if len(pts) >= 2:
+            d.line(pts, fill=(0, 229, 255, int(200 * k)), width=max(2, int(4 * ui_scale)))
+    elif fx == "lightningFx":
+        if math.sin(t_sec * 9.0) > 0.35:
+            pts = [(x0 + w * 0.55, y0)]
+            for s in range(1, 7):
+                pts.append((
+                    x0 + w * (0.4 + 0.3 * _hash_f(s * 17.3 + int(t_sec * 8))),
+                    y0 + h * (s / 6.0),
+                ))
+            d.line(pts, fill=(210, 245, 255, int(235 * k)), width=max(2, int(3.5 * ui_scale)))
+    elif fx in ("dustScratch", "badTv"):
+        for i in range(int(15 + 15 * k)):
+            px = x0 + _hash_f(i * 31.1 + int(t_sec * 12)) * w
+            py = y0 + _hash_f(i * 57.3 + int(t_sec * 12)) * h
+            d.ellipse((px, py, px + 2 * ui_scale, py + 2 * ui_scale), fill=(255, 255, 255, int(140 * k)))
+
+
+def _draw_heart_polygon(cx: float, cy: float, r: float) -> List[Tuple[float, float]]:
+    pts: List[Tuple[float, float]] = []
+    for i in range(28):
+        a = (i / 28.0) * math.tau
+        hx = 16.0 * (math.sin(a) ** 3)
+        hy = -(13.0 * math.cos(a) - 5.0 * math.cos(2 * a) - 2.0 * math.cos(3 * a) - math.cos(4 * a))
+        pts.append((cx + hx * (r / 16.0), cy + hy * (r / 16.0)))
+    return pts
+
+
+def _build_mask_image(w: int, h: int, is_circle: bool, border_radius_px: float, mask_shape: str, invert: bool) -> Image.Image:
+    ms = (mask_shape or "none").strip().lower()
+    mask = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(mask)
+
+    if ms == "circle" or (ms in ("", "none") and is_circle):
+        d.ellipse((0, 0, w - 1, h - 1), fill=255)
+    elif ms == "heart":
+        d.polygon(_draw_heart_polygon(w * 0.5, h * 0.52, min(w, h) * 0.48), fill=255)
+    elif ms == "star":
+        pts = []
+        cx, cy = w * 0.5, h * 0.5
+        rx, ry = w * 0.48, h * 0.48
+        for i in range(10):
+            ang = -math.pi * 0.5 + i * (math.tau / 10.0)
+            rr = 1.0 if i % 2 == 0 else 0.42
+            pts.append((cx + math.cos(ang) * rx * rr, cy + math.sin(ang) * ry * rr))
+        d.polygon(pts, fill=255)
+    elif ms == "diamond":
+        d.polygon([(w * 0.5, 0), (w - 1, h * 0.5), (w * 0.5, h - 1), (0, h * 0.5)], fill=255)
+    elif ms in ("rectangle", "roundedrect", "filmstrip"):
+        rad = max(0, int(round(border_radius_px if ms != "rectangle" else 0)))
+        d.rounded_rectangle((0, 0, w - 1, h - 1), radius=rad, fill=255)
+    else:
+        rad = max(0, int(round(border_radius_px)))
+        if rad > 1:
+            d.rounded_rectangle((0, 0, w - 1, h - 1), radius=min(rad, min(w, h) // 2), fill=255)
+        else:
+            d.rectangle((0, 0, w - 1, h - 1), fill=255)
+
+    if invert and ms not in ("", "none"):
+        mask = ImageOps.invert(mask)
+    return mask
+
+
+def _draw_style_frame(
+    layer: Image.Image,
+    rect: Tuple[int, int, int, int],
+    preset: str,
+    accent_rgba: Tuple[int, int, int, int],
+    strength: float,
+    is_circle: bool,
+    border_radius_px: float,
+    ui_scale: float,
+) -> None:
+    st = (preset or "none").strip()
+    if st in ("", "none"):
+        return
+    k = _clamp(float(strength or 0.75), 0.2, 1.0)
+    x0, y0, x1, y1 = rect
+    rad = int(round(border_radius_px))
+    d = ImageDraw.Draw(layer)
+    bw = max(2, int(round((2.5 + 3.5 * k) * ui_scale)))
+
+    if st == "stickerRim":
+        col = (255, 255, 255, 255)
+        if is_circle:
+            d.ellipse(rect, outline=col, width=bw)
+        else:
+            d.rounded_rectangle(rect, radius=rad, outline=col, width=bw)
+    elif st == "neonGlow":
+        glow_l = Image.new("RGBA", layer.size, (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow_l)
+        gc = (accent_rgba[0], accent_rgba[1], accent_rgba[2], int(235 * k))
+        if is_circle:
+            gd.ellipse(rect, outline=gc, width=bw * 2)
+        else:
+            gd.rounded_rectangle(rect, radius=rad, outline=gc, width=bw * 2)
+        glow_l = glow_l.filter(ImageFilter.GaussianBlur(radius=max(2.0, 6.0 * k * ui_scale)))
+        layer.alpha_composite(glow_l)
+        d = ImageDraw.Draw(layer)
+        core = (255, 255, 255, int(225 * k))
+        if is_circle:
+            d.ellipse(rect, outline=core, width=max(1, bw // 2))
+        else:
+            d.rounded_rectangle(rect, radius=rad, outline=core, width=max(1, bw // 2))
+    elif st == "doubleLuxury":
+        gold = (251, 227, 95, int(235 * k))
+        d.rounded_rectangle(rect, radius=rad, outline=gold, width=bw)
+        ins = max(4, bw + int(4 * ui_scale))
+        if x1 - x0 > ins * 3 and y1 - y0 > ins * 3:
+            d.rounded_rectangle((x0 + ins, y0 + ins, x1 - ins, y1 - ins), radius=max(2, rad - ins), outline=(255, 255, 255, int(190 * k)), width=max(1, bw // 2))
+    elif st == "gradientBorder":
+        d.rounded_rectangle(rect, radius=rad, outline=(255, 45, 220, int(235 * k)), width=bw)
+    elif st == "cyberHud":
+        c = (accent_rgba[0], accent_rgba[1], accent_rgba[2], int(230 * k))
+        arm = max(10, int(min(x1 - x0, y1 - y0) * 0.16))
+        for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+            d.line((cx, cy, cx + sx * arm, cy), fill=c, width=bw)
+            d.line((cx, cy, cx, cy + sy * arm), fill=c, width=bw)
+    elif st == "glassCard":
+        d.rounded_rectangle(rect, radius=rad, outline=(255, 255, 255, int(140 * k)), width=max(1, bw // 2))
+    elif st == "vintageStamp":
+        d.rounded_rectangle(rect, radius=max(2, int(4 * ui_scale)), outline=(245, 232, 200, int(230 * k)), width=bw)
+    elif st == "filmStrip":
+        bar = max(6, int(12 * ui_scale))
+        d.rectangle((x0, y0, x1, y0 + bar), fill=(15, 15, 20, 230))
+        d.rectangle((x0, y1 - bar, x1, y1), fill=(15, 15, 20, 230))
+        step = max(10, bar * 2)
+        for sx in range(x0 + 4, x1 - 4, step):
+            d.rectangle((sx, y0 + 2, sx + bar // 2, y0 + bar - 2), fill=(245, 245, 245, 220))
+            d.rectangle((sx, y1 - bar + 2, sx + bar // 2, y1 - 2), fill=(245, 245, 245, 220))
+
+
 class OverlayFrameRenderer:
     """
-    Renders transparent RGBA overlay frames matching Sinhala Studio's `sceneSpec`:
-    - Unified bottom-to-top `layerOrder`
-    - HarfBuzz Sinhala shaping via Pillow `RAQM` + uploaded exact `.ttf/.otf` fonts
-    - Captions, secondary subtitles, overlay texts, image overlays, Canva shapes, visual FX
+    Renders full WYSIWYG transparent (or bg-photo-composited) RGBA overlay frames matching
+    Sinhala Studio Mobile's `NativeSceneOverlayRenderer.kt`:
+      - Unified bottom-to-top `layerOrder` (`effect_layer`, `shape:*`, `media:*`, `text:*`,
+        `captions_layer`, `subtitles_layer`)
+      - HarfBuzz Sinhala shaping via Pillow `RAQM` + exact uploaded `.ttf/.otf` fonts
+      - Captions, secondary subtitles, overlay texts, overlay images, Canva shapes, visual FX,
+        plus optional animated background photo slideshow (`bgPhotoAnimation`, `bgPhotoEffect`, `bgPhotoStyle`)
     """
+
+    WORD_HIGHLIGHT_ANIMS = {
+        "karaoke", "karaokeBox", "movingUnderline", "slidingBox", "wordJump",
+        "wordGlowPulse", "wordProgressFill", "wordShake", "wordWobble",
+        "markerSwipe", "circleBracket", "wordSpotlightBlur", "rapidFlash", "emphasisSmart",
+    }
+    LETTER_REVEAL_ANIMS = {"typewriter", "typeCursor", "scrambleDecode", "matrixResolve"}
+    CONTINUOUS_TEXT_ANIMS = {
+        "wave", "glitch", "neonFlicker", "pulse", "glow", "spotlightSweep",
+        "floatDrift", "rgbShake", "typeCursor", "beatScalePunch", "altUpDown",
+        "squashStretch", "rubberBand", "curvedArc", "cascadeWaterfall",
+        "hologramWobble", "sparkleWord", "fireIgnite", "electricArc",
+        "handUnderline", "doodlePop", "dollyPush", "jellyWobble", "waterRippleText",
+        "dominoTopple", "audioBounce", "wordGlowPulse", "wordShake",
+        "wordWobble", "wordProgressFill", "wordJump", "markerSwipe",
+    }
+    CONTINUOUS_ELEM_ANIMS = {
+        "floatDrift", "pulseBeat", "slowSpin", "pendulumSwing", "jellyWobble",
+        "shakeJitter", "glitchFlicker", "heartbeat", "kenBurnsZoom", "orbitDrift",
+    }
+    STATIC_VIDEO_EFFECTS = {
+        "none", "", "cinemaBars", "dreamGlow", "polaroidStain",
+        "mosaicBlurGrid", "gaussianBlurCanvas", "hdrFilmicTone",
+        "colorPopSubject", "mirrorTileRepeat",
+    }
 
     def __init__(
         self,
@@ -208,47 +684,137 @@ class OverlayFrameRenderer:
         scene_spec: Dict[str, Any],
         asset_paths: Dict[str, str],
         duration_sec: float,
+        bg_photo_paths: Optional[List[str]] = None,
+        dim_opacity: float = 0.0,
+        render_bg_photos_in_overlay: bool = False,
     ):
         self.width = width
         self.height = height
         self.scene = scene_spec or {}
         self.asset_paths = asset_paths or {}
         self.duration_sec = max(0.2, duration_sec)
+        self.dim_opacity = _clamp(float(dim_opacity or 0.0), 0.0, 0.85)
+        self.render_bg_photos_in_overlay = render_bg_photos_in_overlay and bool(bg_photo_paths)
 
-        self.stage_w = float(self.scene.get("stageWidth") or 360.0)
-        self.stage_h = float(self.scene.get("stageHeight") or 640.0)
-        self.scale_x = self.width / max(1.0, self.stage_w)
-        self.scale_y = self.height / max(1.0, self.stage_h)
+        self.stage_w = max(100.0, float(self.scene.get("stageWidth") or 300.0))
+        self.stage_h = max(100.0, float(self.scene.get("stageHeight") or 533.3333))
+        self.scale_x = self.width / self.stage_w
+        self.scale_y = self.height / self.stage_h
         self.scale = min(self.scale_x, self.scale_y)
 
-        self._font_cache: Dict[Tuple[str, int], ImageFont.FreeTypeFont] = {}
+        self._font_cache: Dict[Tuple[str, int], ImageFont.ImageFont] = {}
         self._img_cache: Dict[str, Image.Image] = {}
+        self._bg_photos: List[Image.Image] = []
         self._fallback_font = _find_fallback_sinhala_font()
         self._raqm_available = bool(hasattr(ImageFont, "Layout") and pil_features.check("raqm"))
 
-        # Pre-seed deterministic particles for visual FX
-        self._effect_type = str(self.scene.get("effectType") or "none").lower()
-        self._effect_intensity = _clamp(float(self.scene.get("effectIntensity") or 0.5), 0.0, 1.0)
-        self._show_effects = bool(self.scene.get("showEffectsLayer", True)) and self._effect_type != "none"
-        self._particles = self._init_particles()
+        if self.render_bg_photos_in_overlay and bg_photo_paths:
+            for p in bg_photo_paths:
+                if p and os.path.exists(p):
+                    try:
+                        im = ImageOps.exif_transpose(Image.open(p)).convert("RGBA")
+                        self._bg_photos.append(im)
+                    except Exception:
+                        pass
 
+        self._effect_type = str(self.scene.get("effectType") or "none").strip()
+        self._effect_intensity = _clamp(float(self.scene.get("effectIntensity") or 0.65), 0.0, 1.0)
+        self._show_effects = (
+            bool(self.scene.get("showEffectsLayer", True))
+            and self._effect_type not in ("", "none")
+            and self._effect_intensity > 0.02
+        )
+
+        self._bg_photo_effect = str(self.scene.get("bgPhotoEffect") or "none").strip()
+        self._bg_photo_effect_intensity = _clamp(float(self.scene.get("bgPhotoEffectIntensity") or 0.70), 0.0, 1.0)
+        self._bg_photo_anim = str(self.scene.get("bgPhotoAnimation") or "none").strip()
+        self._bg_photo_style = str(self.scene.get("bgPhotoStyle") or "none").strip()
+        self._bg_photo_style_rgba = _argb_to_rgba(self.scene.get("bgPhotoStyleColorArgb"), (255, 255, 255, 255))
+
+        self._shapes_by_id = {
+            str(s.get("id")): s
+            for s in (self.scene.get("overlayShapes") or [])
+            if isinstance(s, dict) and s.get("isVisible", True)
+        }
+        self._media_by_id = {
+            str(m.get("id")): m
+            for m in (self.scene.get("overlayMediaItems") or [])
+            if isinstance(m, dict)
+            and m.get("isVisible", True)
+            and str(m.get("mediaType") or "image").lower() != "video"
+        }
+        self._texts_by_id = {
+            str(x.get("id")): x
+            for x in (self.scene.get("overlayTexts") or [])
+            if isinstance(x, dict) and str(x.get("displayText") or x.get("text") or "").strip()
+        }
+
+        self._layer_order = self._reconcile_layer_order()
+        self._particles = self._init_particles()
         self._last_sig: Optional[str] = None
         self._last_bytes: Optional[bytes] = None
 
+    def _reconcile_layer_order(self) -> List[str]:
+        """Exact match with CanvasLayerConstants.reconcileLayerOrder & NativeSceneOverlayRenderer.kt."""
+        natural: List[str] = []
+        if self._show_effects:
+            natural.append("effect_layer")
+        for sid in self._shapes_by_id:
+            natural.append(f"shape:{sid}")
+        for mid in self._media_by_id:
+            natural.append(f"media:{mid}")
+        for tid in self._texts_by_id:
+            natural.append(f"text:{tid}")
+        if self.scene.get("showCaptionsLayer", True) and (self.scene.get("segments") or []):
+            natural.append("captions_layer")
+        if self.scene.get("showSubtitlesLayer", True) and (self.scene.get("subtitleSegments") or []):
+            natural.append("subtitles_layer")
+
+        valid = set(natural)
+        raw_order = self.scene.get("layerOrder") or []
+        aliases = {
+            "effect": "effect_layer",
+            "captions": "captions_layer",
+            "subtitles": "subtitles_layer",
+        }
+        result: List[str] = []
+        seen = set()
+        for tok in raw_order:
+            norm = aliases.get(str(tok), str(tok))
+            if norm in valid and norm not in seen:
+                seen.add(norm)
+                result.append(norm)
+        for tok in natural:
+            if tok not in seen:
+                seen.add(tok)
+                if tok == "effect_layer":
+                    result.insert(0, tok)
+                else:
+                    result.append(tok)
+        return result
+
     def _init_particles(self) -> List[Dict[str, float]]:
         rng = random.Random(202612)
-        count = int(28 + 62 * self._effect_intensity)
-        items = []
-        for _ in range(count):
-            items.append({
+        count = int(28 + 64 * self._effect_intensity)
+        return [
+            {
                 "x": rng.random(),
                 "y": rng.random(),
-                "size": rng.uniform(0.4, 1.4),
-                "speed": rng.uniform(0.12, 0.55),
+                "size": rng.uniform(0.45, 1.45),
+                "speed": rng.uniform(0.10, 0.55),
                 "phase": rng.uniform(0.0, math.tau),
                 "hue": rng.random(),
-            })
-        return items
+            }
+            for _ in range(count)
+        ]
+
+    @staticmethod
+    def _style_anim_type(style: Dict[str, Any]) -> str:
+        return str(style.get("animType") or style.get("animationType") or "none").strip()
+
+    @staticmethod
+    def _style_anim_pattern(style: Dict[str, Any]) -> str:
+        return str(style.get("animPattern") or style.get("animationPattern") or "bySentence").strip()
 
     def _resolve_font(self, style: Dict[str, Any], px_size: int, active: bool = False) -> ImageFont.ImageFont:
         key_name = "activeFontAssetKey" if active else "fontAssetKey"
@@ -285,49 +851,70 @@ class OverlayFrameRenderer:
         if not path or not os.path.exists(path):
             return None
         try:
-            im = Image.open(path).convert("RGBA")
+            im = ImageOps.exif_transpose(Image.open(path)).convert("RGBA")
             self._img_cache[asset_key] = im
             return im
         except Exception:
             return None
 
     def has_any_overlay_content(self) -> bool:
-        if self._show_effects:
+        if self.render_bg_photos_in_overlay:
             return True
-        if self.scene.get("showCaptionsLayer", True) and self.scene.get("segments"):
+        if self._bg_photo_effect not in ("", "none") or self._bg_photo_style not in ("", "none"):
             return True
-        if self.scene.get("showSubtitlesLayer", True) and self.scene.get("subtitleSegments"):
-            return True
-        if self.scene.get("overlayTexts"):
-            return True
-        if self.scene.get("overlayShapes"):
-            return True
-        for m in self.scene.get("overlayMediaItems") or []:
-            if str(m.get("mediaType") or "image").lower() != "video":
-                return True
-        return False
+        return bool(self._layer_order)
+
+    def _find_active_segment(self, t_sec: float, segments: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Matches EditorTab._getActiveSegment & NativeSceneOverlayRenderer.findActiveSegment 1:1."""
+        if not segments:
+            return None
+        active = None
+        for s in segments:
+            st = float(s.get("start") or 0.0)
+            en = float(s.get("end") or st + 2.0)
+            if (st - 0.06) <= t_sec <= (en + 0.06):
+                if active is None or st > float(active.get("start") or 0.0):
+                    active = s
+        if active is not None:
+            return active
+
+        # Up to 0.85s latching hold across brief pauses before next segment starts
+        sorted_segs = sorted(segments, key=lambda x: float(x.get("start") or 0.0))
+        for i, s in enumerate(sorted_segs):
+            en = float(s.get("end") or 0.0)
+            if en < t_sec <= (en + 0.85):
+                nxt = sorted_segs[i + 1] if i + 1 < len(sorted_segs) else None
+                if nxt is None or t_sec < float(nxt.get("start") or 0.0):
+                    return s
+        return None
 
     def _frame_signature(self, t: float) -> Optional[str]:
-        """Returns a cache key if the frame is static at time t, or None if animated."""
-        if self._show_effects:
+        """Returns a cache key ONLY when nothing is animating at time t; None forces fresh render."""
+        if self._show_effects and self._effect_type not in self.STATIC_VIDEO_EFFECTS:
+            return None
+        if self.render_bg_photos_in_overlay and self._bg_photo_anim not in ("", "none"):
+            return None
+        if self._bg_photo_effect not in ("", "none"):
             return None
 
         parts: List[str] = []
+        if self.render_bg_photos_in_overlay and self._bg_photos:
+            idx = min(len(self._bg_photos) - 1, int(t / max(0.1, self.duration_sec / len(self._bg_photos))))
+            parts.append(f"bgp:{idx}")
 
         def check_track(prefix: str, enabled: bool, segs: List[Dict[str, Any]], style: Dict[str, Any]) -> bool:
             if not enabled or not segs:
                 return True
-            anim = str(style.get("animationType") or "none").lower()
-            wave_id = str(style.get("colorWaveId") or "none").lower()
-            glow_style = str(style.get("glowStyle") or "steady").lower()
-            for s in segs:
-                st = float(s.get("start") or 0.0)
-                en = float(s.get("end") or 0.0)
-                if st <= t <= en:
-                    if anim != "none" or wave_id not in ("", "none") or glow_style in ("pulse", "strobe", "rainbow"):
-                        return False
-                    parts.append(f"{prefix}:{s.get('id') or st}")
-                    break
+            seg = self._find_active_segment(t, segs)
+            if not seg:
+                return True
+            anim = self._style_anim_type(style)
+            pat = self._style_anim_pattern(style)
+            wave_id = str(style.get("colorWaveId") or "none").strip()
+            glow_style = str(style.get("glowStyle") or "none").strip()
+            if anim != "none" or pat in ("byWord", "byLetter") or wave_id not in ("", "none") or glow_style in ("pulseWave", "sparkle", "lightning"):
+                return False
+            parts.append(f"{prefix}:{seg.get('id') or seg.get('start')}")
             return True
 
         if not check_track("cap", bool(self.scene.get("showCaptionsLayer", True)),
@@ -339,36 +926,86 @@ class OverlayFrameRenderer:
                            self.scene.get("subtitleStyle") or {}):
             return None
 
-        for tx in self.scene.get("overlayTexts") or []:
+        for tx in self._texts_by_id.values():
             vis = bool(tx.get("isVisibleAlways", True)) or (
                 float(tx.get("startSeconds") or 0.0) <= t <= float(tx.get("endSeconds") or self.duration_sec)
             )
             if vis:
-                if str(tx.get("animType") or "none").lower() != "none" or str(tx.get("colorWaveId") or "none").lower() not in ("", "none"):
+                if self._style_anim_type(tx) != "none" or str(tx.get("colorWaveId") or "none") not in ("", "none"):
                     return None
                 parts.append(f"txt:{tx.get('id')}")
 
-        for sh in self.scene.get("overlayShapes") or []:
+        for sh in self._shapes_by_id.values():
             vis = bool(sh.get("isVisibleAlways", True)) or (
                 float(sh.get("startSeconds") or 0.0) <= t <= float(sh.get("endSeconds") or self.duration_sec)
             )
             if vis:
-                if str(sh.get("animation") or "none").lower() not in ("", "none"):
+                if str(sh.get("animationType") or sh.get("animation") or "none") not in ("", "none"):
                     return None
                 parts.append(f"sh:{sh.get('id')}")
 
-        for m in self.scene.get("overlayMediaItems") or []:
-            if str(m.get("mediaType") or "image").lower() == "video":
-                continue
+        for m in self._media_by_id.values():
             vis = bool(m.get("isVisibleAlways", True)) or (
                 float(m.get("startSeconds") or 0.0) <= t <= float(m.get("endSeconds") or self.duration_sec)
             )
             if vis:
-                if str(m.get("animation") or "none").lower() not in ("", "none"):
+                if str(m.get("animationType") or m.get("animation") or "none") not in ("", "none"):
+                    return None
+                if str(m.get("photoEffect") or "none") not in ("", "none"):
                     return None
                 parts.append(f"img:{m.get('id')}")
 
         return "|".join(parts)
+
+    def _draw_animated_bg_photo(self, canvas: Image.Image, t: float) -> None:
+        if not self._bg_photos:
+            return
+        per_img = self.duration_sec / max(1, len(self._bg_photos))
+        idx = min(len(self._bg_photos) - 1, max(0, int(t / max(0.1, per_img))))
+        local_t = max(0.0, t - idx * per_img)
+        src = self._bg_photos[idx]
+
+        # Cover-fit photo to canvas dimensions
+        scale_fit = max(self.width / max(1.0, src.width), self.height / max(1.0, src.height))
+        base_w = max(self.width, int(round(src.width * scale_fit)))
+        base_h = max(self.height, int(round(src.height * scale_fit)))
+
+        alpha, sx, sy, dx, dy, rot = _compute_element_anim_state(
+            self._bg_photo_anim,
+            t_sec=local_t,
+            start_sec=0.0,
+            speed=1.0,
+            ref_w=float(self.width),
+            ref_h=float(self.height),
+            ui_scale=self.scale,
+        )
+        # Ensure Ken Burns / drift always covers full frame cleanly
+        extra = 1.12 if self._bg_photo_anim in ("kenBurnsZoom", "floatDrift", "orbitDrift", "shakeJitter") else 1.0
+        tw = max(16, int(round(base_w * sx * extra)))
+        th = max(16, int(round(base_h * sy * extra)))
+        im = src.resize((tw, th), Image.BILINEAR)
+
+        if self._bg_photo_effect not in ("", "none"):
+            im = _apply_photo_effect_image(im, self._bg_photo_effect, self._bg_photo_effect_intensity, t)
+        if abs(rot) > 0.05:
+            im = im.rotate(-rot, expand=True, resample=Image.BICUBIC)
+
+        # Center-crop to canvas with offset (dx, dy)
+        cx = int(round((im.width - self.width) * 0.5 - dx))
+        cy = int(round((im.height - self.height) * 0.5 - dy))
+        bg_layer = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 255))
+        bg_layer.alpha_composite(im, (-cx, -cy))
+
+        if self.dim_opacity > 0.01:
+            dim = Image.new("RGBA", (self.width, self.height), (0, 0, 0, int(255 * self.dim_opacity)))
+            bg_layer.alpha_composite(dim)
+
+        if alpha < 0.99:
+            r, g, b, a = bg_layer.split()
+            a = a.point(lambda v: int(v * alpha))
+            bg_layer = Image.merge("RGBA", (r, g, b, a))
+
+        canvas.alpha_composite(bg_layer)
 
     def render_frame_rgba_bytes(self, t: float) -> bytes:
         sig = self._frame_signature(t)
@@ -377,30 +1014,28 @@ class OverlayFrameRenderer:
 
         canvas = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
 
-        shapes_by_id = {str(s.get("id")): s for s in (self.scene.get("overlayShapes") or [])}
-        media_by_id = {
-            str(m.get("id")): m
-            for m in (self.scene.get("overlayMediaItems") or [])
-            if str(m.get("mediaType") or "image").lower() != "video"
-        }
-        texts_by_id = {str(x.get("id")): x for x in (self.scene.get("overlayTexts") or [])}
+        # 0. Optional animated background photo + background photo FX/frame
+        if self.render_bg_photos_in_overlay:
+            self._draw_animated_bg_photo(canvas, t)
 
-        layer_order = list(self.scene.get("layerOrder") or [])
-        if not layer_order:
-            layer_order = (
-                [f"shape:{k}" for k in shapes_by_id]
-                + [f"media:{k}" for k in media_by_id]
-                + ["effect"]
-                + [f"text:{k}" for k in texts_by_id]
-                + ["subtitles", "captions"]
+        if self._bg_photo_effect not in ("", "none") and self._bg_photo_effect_intensity > 0.02:
+            _draw_photo_effect_overlay(
+                canvas, (0, 0, self.width, self.height),
+                self._bg_photo_effect, self._bg_photo_effect_intensity, t, self.scale,
+            )
+        if self._bg_photo_style not in ("", "none"):
+            _draw_style_frame(
+                canvas, (0, 0, self.width - 1, self.height - 1),
+                self._bg_photo_style, self._bg_photo_style_rgba,
+                0.85, False, 10.0 * self.scale, self.scale,
             )
 
-        for token in layer_order:
-            tok = str(token)
-            if tok == "effect":
+        # 1. Render strictly in user's reconciled bottom-to-top layerOrder!
+        for tok in self._layer_order:
+            if tok == "effect_layer":
                 if self._show_effects:
                     self._draw_visual_effect(canvas, t)
-            elif tok == "captions":
+            elif tok == "captions_layer":
                 if self.scene.get("showCaptionsLayer", True):
                     self._draw_caption_track(
                         canvas,
@@ -410,7 +1045,7 @@ class OverlayFrameRenderer:
                         float(self.scene.get("captionRelativeX") or 0.5),
                         float(self.scene.get("captionRelativeY") or 0.82),
                     )
-            elif tok == "subtitles":
+            elif tok == "subtitles_layer":
                 if self.scene.get("showSubtitlesLayer", True) and self.scene.get("subtitleSegments"):
                     self._draw_caption_track(
                         canvas,
@@ -421,15 +1056,15 @@ class OverlayFrameRenderer:
                         float(self.scene.get("subtitleRelativeY") or 0.90),
                     )
             elif tok.startswith("shape:"):
-                sh = shapes_by_id.get(tok[6:])
+                sh = self._shapes_by_id.get(tok[6:])
                 if sh:
                     self._draw_shape(canvas, sh, t)
             elif tok.startswith("media:"):
-                m = media_by_id.get(tok[6:])
+                m = self._media_by_id.get(tok[6:])
                 if m:
                     self._draw_image_overlay(canvas, m, t)
             elif tok.startswith("text:"):
-                tx = texts_by_id.get(tok[5:])
+                tx = self._texts_by_id.get(tok[5:])
                 if tx:
                     self._draw_overlay_text(canvas, tx, t)
 
@@ -442,55 +1077,86 @@ class OverlayFrameRenderer:
             self._last_bytes = None
         return raw
 
-    def _compute_anim_transform(
+    def _compute_text_anim_transform(
         self, anim: str, local_t: float, total_dur: float
-    ) -> Tuple[float, float, float, float]:
-        """Returns (scale_mult, dx_px, dy_px, alpha_mult)."""
-        a = (anim or "none").lower()
+    ) -> Tuple[float, float, float, float, float]:
+        """Returns (scale_mult, dx_px, dy_px, alpha_mult, rot_deg) for CaptionAnimationType."""
+        a = (anim or "none").strip()
         if a in ("", "none"):
-            return 1.0, 0.0, 0.0, 1.0
-        intro = min(0.32, max(0.08, total_dur * 0.25))
+            return 1.0, 0.0, 0.0, 1.0, 0.0
+        intro = min(0.38, max(0.10, total_dur * 0.28))
         p = _clamp(local_t / intro, 0.0, 1.0)
         ease_out = 1.0 - (1.0 - p) ** 3
+        c1 = 1.70158
+        ease_back = 1.0 + (c1 + 1.0) * ((p - 1.0) ** 3) + c1 * ((p - 1.0) ** 2)
 
-        if "fade" in a:
-            return 1.0, 0.0, 0.0, ease_out
-        if "pop" in a or "zoom" in a:
-            # Smooth overshoot pop
-            s = 0.65 + 0.35 * ease_out + (0.10 * math.sin(p * math.pi) if p < 1.0 else 0.0)
-            return s, 0.0, 0.0, _clamp(p * 1.4, 0.0, 1.0)
-        if "bounce" in a:
-            dy = -abs(math.sin(local_t * 5.0)) * 12.0 * self.scale * (1.0 - 0.5 * p)
-            return 0.85 + 0.15 * ease_out, 0.0, dy, _clamp(p * 1.4, 0.0, 1.0)
-        if "slide" in a or "rise" in a:
-            dy = (1.0 - ease_out) * 34.0 * self.scale
-            return 1.0, 0.0, dy, ease_out
-        if "wave" in a or "float" in a:
-            dy = math.sin(local_t * 4.2) * 8.0 * self.scale
-            return 1.0, 0.0, dy, 1.0
-        if "shake" in a or "glitch" in a:
-            dx = math.sin(local_t * 36.0) * 5.0 * self.scale
-            return 1.0, dx, 0.0, 1.0
-        return 1.0, 0.0, 0.0, 1.0
+        # Exit animations near end of segment
+        rem = max(0.0, total_dur - local_t)
+        if a in ("gravityFallOut", "scatterExit") and rem < 0.35:
+            ep = 1.0 - (rem / 0.35)
+            return 1.0, 0.0, ep * ep * 90.0 * self.scale, max(0.0, 1.0 - ep), ep * 12.0
+
+        al = a.lower()
+        if al in ("fade", "blurin", "outlinetofill"):
+            return 1.0, 0.0, 0.0, ease_out, 0.0
+        if al in ("pop", "elasticsnap", "rapidflash", "doodlepop"):
+            s = _clamp(0.55 + 0.45 * ease_back, 0.3, 1.32)
+            return s, 0.0, 0.0, _clamp(p * 1.6, 0.0, 1.0), 0.0
+        if al in ("zoom", "unfoldpaper"):
+            return 0.50 + 0.50 * ease_out, 0.0, 0.0, ease_out, 0.0
+        if al == "zoomhugein":
+            return 1.85 - 0.85 * ease_out, 0.0, 0.0, ease_out, 0.0
+        if al in ("slideup", "risebaseline"):
+            return 1.0, 0.0, (1.0 - ease_out) * 42.0 * self.scale, ease_out, 0.0
+        if al in ("slideleft", "maskwipe"):
+            return 1.0, (1.0 - ease_out) * 58.0 * self.scale, 0.0, ease_out, 0.0
+        if al in ("bounce", "kineticdrop", "letterdropstagger"):
+            dy = -abs(math.sin(local_t * 5.2)) * 12.0 * self.scale * max(0.15, 1.0 - p * 0.7)
+            if p < 1.0:
+                dy -= (1.0 - ease_out) * 48.0 * self.scale
+            return _clamp(0.85 + 0.15 * ease_back, 0.5, 1.2), 0.0, dy, _clamp(p * 1.8, 0.0, 1.0), 0.0
+        if al in ("rotatein", "swingpendulum"):
+            return 0.75 + 0.25 * ease_back, 0.0, 0.0, ease_out, (1.0 - ease_back) * -18.0
+        if al == "flip3d":
+            return _clamp(0.65 + 0.35 * ease_back, 0.3, 1.15), 0.0, 0.0, ease_out, 0.0
+        if al in ("wave", "floatdrift", "cascadewaterfall", "altupdown", "waterrippletext"):
+            dy = math.sin(local_t * 4.5) * 9.0 * self.scale
+            rot = math.sin(local_t * 2.2) * 2.2 if al == "floatdrift" else 0.0
+            return 1.0, 0.0, dy, _clamp(p * 2.0, 0.0, 1.0), rot
+        if al in ("pulse", "glow", "beatscalepunch", "audiobounce", "squashstretch", "rubberband", "jellywobble"):
+            sc = 1.0 + 0.09 * math.sin(local_t * 6.0)
+            return sc, 0.0, 0.0, 1.0, 0.0
+        if al == "dollypush":
+            sc = 1.0 + 0.12 * _clamp(local_t / max(0.5, total_dur), 0.0, 1.0)
+            return sc, 0.0, 0.0, 1.0, 0.0
+        if al in ("glitch", "rgbshake", "hologramwobble"):
+            dx = math.sin(local_t * 42.0) * 6.0 * self.scale if math.sin(local_t * 14.0) > 0.2 else 0.0
+            alpha = 0.72 if (al == "hologramwobble" and math.sin(local_t * 22.0) > 0.6) else 1.0
+            return 1.0, dx, 0.0, alpha, 0.0
+        if al == "neonflicker":
+            flick = 0.45 if (math.sin(local_t * 37.0) > 0.82) else 1.0
+            return 1.0, 0.0, 0.0, flick, 0.0
+        return 1.0, 0.0, 0.0, 1.0, 0.0
 
     def _apply_color_wave(self, base_rgba: Tuple[int, int, int, int], wave_id: str, speed: float, t: float) -> Tuple[int, int, int, int]:
-        w = (wave_id or "none").lower()
+        w = (wave_id or "none").strip().lower()
         if w in ("", "none"):
             return base_rgba
         spd = max(0.2, float(speed or 1.0))
         phase = (t * spd * 0.45) % 1.0
-        if "rainbow" in w or "neon" in w or "prism" in w:
+        if any(k in w for k in ("rainbow", "neon", "prism", "aurora", "candy")):
             r, g, b = colorsys.hsv_to_rgb(phase, 0.92, 1.0)
             return (int(r * 255), int(g * 255), int(b * 255), base_rgba[3])
-        if "fire" in w or "sunset" in w or "gold" in w:
-            h = 0.03 + 0.11 * (0.5 + 0.5 * math.sin(t * spd * 3.0))
+        if any(k in w for k in ("fire", "sunset", "gold", "lava", "warm")):
+            h = 0.02 + 0.12 * (0.5 + 0.5 * math.sin(t * spd * 3.0))
             r, g, b = colorsys.hsv_to_rgb(h, 0.95, 1.0)
             return (int(r * 255), int(g * 255), int(b * 255), base_rgba[3])
-        if "cyber" in w or "ocean" in w or "ice" in w:
-            h = 0.50 + 0.18 * (0.5 + 0.5 * math.sin(t * spd * 3.0))
-            r, g, b = colorsys.hsv_to_rgb(h, 0.85, 1.0)
+        if any(k in w for k in ("cyber", "ocean", "ice", "electric", "mint", "teal")):
+            h = 0.48 + 0.20 * (0.5 + 0.5 * math.sin(t * spd * 3.0))
+            r, g, b = colorsys.hsv_to_rgb(h, 0.88, 1.0)
             return (int(r * 255), int(g * 255), int(b * 255), base_rgba[3])
-        return base_rgba
+        r, g, b = colorsys.hsv_to_rgb(phase, 0.85, 1.0)
+        return (int(r * 255), int(g * 255), int(b * 255), base_rgba[3])
 
     def _wrap_text_lines(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: int) -> List[str]:
         out_lines: List[str] = []
@@ -513,23 +1179,30 @@ class OverlayFrameRenderer:
         self,
         canvas: Image.Image,
         text: str,
-        cx: float,
-        cy: float,
+        rel_x: float,
+        rel_y: float,
+        dx: float,
+        dy: float,
         font: ImageFont.ImageFont,
         text_rgba: Tuple[int, int, int, int],
         stroke_rgba: Tuple[int, int, int, int],
         stroke_w: float,
+        outline_style: str,
         show_bg: bool,
         bg_rgba: Tuple[int, int, int, int],
         bg_opacity: float,
         border_radius: float,
         glow_enabled: bool,
+        glow_style: str,
         glow_rgba: Tuple[int, int, int, int],
         glow_radius: float,
         glow_intensity: float,
+        t_sec: float,
         alpha_mult: float = 1.0,
+        rot_deg: float = 0.0,
         active_word: Optional[str] = None,
         active_word_rgba: Optional[Tuple[int, int, int, int]] = None,
+        anim_type: str = "none",
         align: str = "center",
     ) -> None:
         if not text.strip() or alpha_mult <= 0.01:
@@ -538,13 +1211,14 @@ class OverlayFrameRenderer:
         tmp_draw = ImageDraw.Draw(canvas)
         max_w = int(self.width * 0.88)
         lines = self._wrap_text_lines(tmp_draw, text, font, max_w)
+        sw = max(0, int(round(stroke_w)))
 
         line_boxes = []
         total_h = 0
         max_line_w = 0
         line_gap = max(6, int(round(8 * self.scale)))
         for ln in lines:
-            bb = tmp_draw.textbbox((0, 0), ln, font=font, stroke_width=int(round(stroke_w)))
+            bb = tmp_draw.textbbox((0, 0), ln, font=font, stroke_width=sw)
             lw = max(1, bb[2] - bb[0])
             lh = max(1, bb[3] - bb[1])
             line_boxes.append((ln, lw, lh, bb[0], bb[1]))
@@ -554,7 +1228,11 @@ class OverlayFrameRenderer:
 
         pad_x = int(round(16 * self.scale))
         pad_y = int(round(10 * self.scale))
-        glow_pad = int(round((glow_radius * self.scale * 2.2) if glow_enabled else 0)) + 8
+        glow_pulse = 1.0
+        if glow_enabled and glow_style in ("pulseWave", "sparkle", "lightning"):
+            glow_pulse = 0.55 + 0.55 * (0.5 + 0.5 * math.sin(t_sec * 5.0))
+        eff_glow = glow_enabled and glow_style != "none" and glow_radius > 0.5
+        glow_pad = int(round((glow_radius * self.scale * 2.2) if eff_glow else 0)) + int(round(12 * self.scale))
         box_w = max_line_w + pad_x * 2 + glow_pad * 2
         box_h = total_h + pad_y * 2 + glow_pad * 2
 
@@ -562,75 +1240,97 @@ class OverlayFrameRenderer:
         draw = ImageDraw.Draw(layer)
 
         if show_bg and bg_opacity > 0.01:
-            ba = int(_clamp(bg_rgba[3] * bg_opacity * alpha_mult, 0, 255))
-            rect = (
-                glow_pad,
-                glow_pad,
-                box_w - glow_pad,
-                box_h - glow_pad,
-            )
+            ba = int(_clamp(255 * bg_opacity * alpha_mult, 0, 255))
+            rect = (glow_pad, glow_pad, box_w - glow_pad, box_h - glow_pad)
             rad = int(round(border_radius * self.scale))
             draw.rounded_rectangle(rect, radius=rad, fill=(bg_rgba[0], bg_rgba[1], bg_rgba[2], ba))
 
-        # Optional glow layer behind text
-        if glow_enabled and glow_radius > 0.5:
+        if eff_glow:
             glow_img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
             gdraw = ImageDraw.Draw(glow_img)
-            ga = int(_clamp(255 * glow_intensity * alpha_mult, 30, 255))
+            ga = int(_clamp(245 * glow_intensity * glow_pulse * alpha_mult, 30, 255))
             gc = (glow_rgba[0], glow_rgba[1], glow_rgba[2], ga)
             cur_y = glow_pad + pad_y
             for ln, lw, lh, ox, oy in line_boxes:
-                if align == "left":
-                    lx = glow_pad + pad_x - ox
-                elif align == "right":
-                    lx = box_w - glow_pad - pad_x - lw - ox
-                else:
-                    lx = (box_w - lw) // 2 - ox
-                gdraw.text((lx, cur_y - oy), ln, font=font, fill=gc, stroke_width=max(2, int(round(stroke_w + 2))), stroke_fill=gc)
+                lx = (glow_pad + pad_x - ox) if align == "left" else (
+                    (box_w - glow_pad - pad_x - lw - ox) if align == "right" else ((box_w - lw) // 2 - ox)
+                )
+                gdraw.text((lx, cur_y - oy), ln, font=font, fill=gc, stroke_width=max(2, sw + 2), stroke_fill=gc)
                 cur_y += lh + line_gap
-            glow_img = glow_img.filter(ImageFilter.GaussianBlur(radius=max(1.0, glow_radius * self.scale * 0.65)))
+            glow_img = glow_img.filter(ImageFilter.GaussianBlur(radius=max(1.2, glow_radius * self.scale * 0.65)))
             layer = Image.alpha_composite(layer, glow_img)
             draw = ImageDraw.Draw(layer)
 
-        # Draw crisp foreground text + stroke (+ optional karaoke highlight word)
         ta = int(_clamp(text_rgba[3] * alpha_mult, 0, 255))
         sa = int(_clamp(stroke_rgba[3] * alpha_mult, 0, 255))
         fg = (text_rgba[0], text_rgba[1], text_rgba[2], ta)
         sc = (stroke_rgba[0], stroke_rgba[1], stroke_rgba[2], sa)
-        sw = max(0, int(round(stroke_w)))
+        al_type = (anim_type or "none").lower()
 
         cur_y = glow_pad + pad_y
         for ln, lw, lh, ox, oy in line_boxes:
-            if align == "left":
-                lx = glow_pad + pad_x - ox
-            elif align == "right":
-                lx = box_w - glow_pad - pad_x - lw - ox
-            else:
-                lx = (box_w - lw) // 2 - ox
+            lx = (glow_pad + pad_x - ox) if align == "left" else (
+                (box_w - glow_pad - pad_x - lw - ox) if align == "right" else ((box_w - lw) // 2 - ox)
+            )
 
-            if active_word and active_word_rgba and active_word in ln:
-                # Render word-by-word to highlight active karaoke word cleanly
+            # Optional 3D Extrude / Hard Drop / RGB Glitch echo behind foreground
+            if outline_style in ("extrude3D", "hardDrop"):
+                steps = 4 if outline_style == "extrude3D" else 1
+                off_s = max(2, int(round(3.5 * self.scale)))
+                for st_i in range(steps, 0, -1):
+                    draw.text((lx + st_i * (off_s // max(1, steps)), cur_y - oy + st_i * off_s), ln, font=font, fill=sc)
+            elif al_type in ("glitch", "rgbshake"):
+                sh = max(2, int(round(4.0 * self.scale)))
+                draw.text((lx - sh, cur_y - oy), ln, font=font, fill=(0, 229, 255, int(ta * 0.65)))
+                draw.text((lx + sh, cur_y - oy), ln, font=font, fill=(255, 35, 110, int(ta * 0.65)))
+
+            if active_word and active_word_rgba and active_word.strip():
                 words = ln.split(" ")
                 wx = lx
                 for idx, w in enumerate(words):
                     token = w + (" " if idx < len(words) - 1 else "")
+                    wbb = draw.textbbox((0, 0), token, font=font, stroke_width=sw)
+                    ww = max(1, wbb[2] - wbb[0])
                     is_act = (w.strip() == active_word.strip())
-                    c_use = (
-                        active_word_rgba[0],
-                        active_word_rgba[1],
-                        active_word_rgba[2],
-                        int(_clamp(active_word_rgba[3] * alpha_mult, 0, 255)),
-                    ) if is_act else fg
-                    draw.text((wx, cur_y - oy), token, font=font, fill=c_use, stroke_width=sw, stroke_fill=sc if sw > 0 else None)
-                    wbb = draw.textbbox((0, 0), token, font=font)
-                    wx += max(1, wbb[2] - wbb[0])
+                    word_dy = 0
+                    if is_act:
+                        if al_type in ("karaokebox", "slidingbox", "markerswipe"):
+                            box_col = (glow_rgba[0], glow_rgba[1], glow_rgba[2], int(215 * alpha_mult))
+                            draw.rounded_rectangle(
+                                (wx - 4 * self.scale, cur_y - 3 * self.scale, wx + ww + 2 * self.scale, cur_y + lh + 3 * self.scale),
+                                radius=int(6 * self.scale),
+                                fill=box_col,
+                            )
+                        elif al_type in ("movingunderline", "handunderline"):
+                            ul_y = cur_y + lh + int(2 * self.scale)
+                            draw.line((wx, ul_y, wx + ww, ul_y), fill=(active_word_rgba[0], active_word_rgba[1], active_word_rgba[2], ta), width=max(2, int(3.5 * self.scale)))
+                        elif al_type == "circlebracket":
+                            draw.ellipse(
+                                (wx - 5 * self.scale, cur_y - 4 * self.scale, wx + ww + 5 * self.scale, cur_y + lh + 4 * self.scale),
+                                outline=(active_word_rgba[0], active_word_rgba[1], active_word_rgba[2], ta),
+                                width=max(2, int(2.5 * self.scale)),
+                            )
+                        elif al_type == "wordjump":
+                            word_dy = -int(round(7.0 * self.scale))
+                        c_use = (active_word_rgba[0], active_word_rgba[1], active_word_rgba[2], ta)
+                    else:
+                        dim_f = 0.55 if al_type in ("wordspotlightblur", "wordglowpulse") else 1.0
+                        c_use = (fg[0], fg[1], fg[2], int(ta * dim_f))
+                    draw.text((wx, cur_y - oy + word_dy), token, font=font, fill=c_use, stroke_width=sw, stroke_fill=sc if sw > 0 else None)
+                    wx += ww
             else:
                 draw.text((lx, cur_y - oy), ln, font=font, fill=fg, stroke_width=sw, stroke_fill=sc if sw > 0 else None)
             cur_y += lh + line_gap
 
-        paste_x = int(round(cx - box_w / 2.0))
-        paste_y = int(round(cy - box_h / 2.0))
-        canvas.alpha_composite(layer, (paste_x, paste_y))
+        if abs(rot_deg) > 0.1:
+            layer = layer.rotate(-rot_deg, expand=True, resample=Image.BICUBIC)
+
+        # Flutter Align positioning so captions never clip off canvas edges
+        inner_w = max_line_w + pad_x * 2
+        inner_h = total_h + pad_y * 2
+        cx = _aligned_center(rel_x, float(self.width), float(min(inner_w, self.width))) + dx
+        cy = _aligned_center(rel_y, float(self.height), float(min(inner_h, self.height))) + dy
+        canvas.alpha_composite(layer, (int(round(cx - layer.width * 0.5)), int(round(cy - layer.height * 0.5))))
 
     def _draw_caption_track(
         self,
@@ -641,93 +1341,103 @@ class OverlayFrameRenderer:
         rel_x: float,
         rel_y: float,
     ) -> None:
-        active_seg = None
-        for s in segments:
-            st = float(s.get("start") or 0.0)
-            en = float(s.get("end") or 0.0)
-            if st <= t <= en:
-                active_seg = s
-                break
+        active_seg = self._find_active_segment(t, segments)
         if not active_seg:
             return
 
         st = float(active_seg.get("start") or 0.0)
-        en = float(active_seg.get("end") or st + 1.0)
-        dur = max(0.1, en - st)
+        en = float(active_seg.get("end") or st + 2.0)
+        dur = max(0.15, en - st)
         local_t = max(0.0, t - st)
 
-        anim = str(style.get("animationType") or "none").lower()
-        pattern = str(style.get("animationPattern") or "wholePhrase").lower()
+        anim = self._style_anim_type(style)
+        pattern = self._style_anim_pattern(style)
         text = str(active_seg.get("displayText") or active_seg.get("text") or "")
 
-        # Letter-by-letter reveal (typewriter / graphemeSteps)
+        # Letter-by-letter reveal (ZWJ-safe Sinhala graphemeSteps)
         graphemes = active_seg.get("graphemeSteps")
         if isinstance(graphemes, list) and graphemes and (
-            pattern == "byletter" or "typewriter" in anim or "letter" in anim or "cipher" in anim
+            pattern == "byLetter" or anim in self.LETTER_REVEAL_ANIMS
         ):
-            idx = int(_clamp((local_t / max(0.15, dur * 0.85)) * len(graphemes), 0, len(graphemes) - 1))
+            idx = int(_clamp((local_t / max(0.15, dur * 0.82)) * len(graphemes), 0, len(graphemes) - 1))
             text = str(graphemes[idx])
+            if anim == "typeCursor" and (int(t * 3.5) & 1) == 0:
+                text += "|"
 
-        # Word-by-word / Karaoke active word detection
+        # Word-by-word reveal / Karaoke active word detection
         active_word = None
         words = active_seg.get("words")
         if isinstance(words, list) and words:
-            if pattern == "byword" and "karaoke" not in anim:
-                revealed = [str(w.get("displayWord") or w.get("word") or "") for w in words if float(w.get("start") or 0.0) <= t]
-                if revealed:
-                    text = " ".join(revealed)
-            if "karaoke" in anim or "highlight" in anim or "word" in anim:
+            if anim in self.WORD_HIGHLIGHT_ANIMS:
                 for w in words:
-                    if float(w.get("start") or 0.0) <= t <= float(w.get("end") or 0.0):
+                    ws = float(w.get("start") or 0.0)
+                    we = float(w.get("end") or ws + 0.3)
+                    if ws <= t <= (we + 0.15):
                         active_word = str(w.get("displayWord") or w.get("word") or "")
                         break
+            elif pattern == "byWord" and anim != "none":
+                revealed = [
+                    str(w.get("displayWord") or w.get("word") or "")
+                    for w in words
+                    if float(w.get("start") or 0.0) <= t
+                ]
+                if revealed:
+                    text = " ".join(revealed)
+                else:
+                    text = str(words[0].get("displayWord") or words[0].get("word") or "")
 
-        scale_m, dx, dy, alpha_m = self._compute_anim_transform(anim, local_t, dur)
-        base_font_size = float(style.get("fontSize") or 24.0) * self.scale * scale_m
+        scale_m, dx, dy, alpha_m, rot_d = self._compute_text_anim_transform(anim, local_t, dur)
+        base_font_size = float(style.get("fontSize") or 26.0) * self.scale * scale_m
         font = self._resolve_font(style, int(round(base_font_size)))
 
-        text_rgba = _argb_to_rgba(style.get("textColor") or style.get("textColorArgb"), (255, 255, 255, 255))
+        text_rgba = _argb_to_rgba(style.get("textColorArgb") if style.get("textColorArgb") is not None else style.get("textColor"), (255, 255, 255, 255))
         text_rgba = self._apply_color_wave(
             text_rgba,
             str(style.get("colorWaveId") or "none"),
             float(style.get("colorWaveSpeed") or 1.0),
             t,
         )
-        stroke_rgba = _argb_to_rgba(style.get("strokeColor") or style.get("strokeColorArgb"), (0, 0, 0, 255))
-        stroke_w = float(style.get("strokeWidth") or 2.0) * self.scale * 0.65
-        bg_rgba = _argb_to_rgba(style.get("backgroundColor") or style.get("backgroundColorArgb"), (0, 0, 0, 255))
-        show_bg = bool(style.get("showBackgroundBox", False))
-        bg_op = float(style.get("backgroundOpacity") or 0.55)
-        border_rad = float(style.get("borderRadius") or 12.0)
+        stroke_rgba = _argb_to_rgba(style.get("strokeColorArgb") if style.get("strokeColorArgb") is not None else style.get("strokeColor"), (0, 0, 0, 255))
+        stroke_w = float(style.get("strokeWidth") if style.get("strokeWidth") is not None else 2.5) * self.scale * 0.65
+        bg_rgba = _argb_to_rgba(style.get("backgroundColorArgb") if style.get("backgroundColorArgb") is not None else style.get("backgroundColor"), (0, 0, 0, 204))
+        show_bg = bool(style.get("showBackgroundBox", True))
+        bg_op = float(style.get("backgroundOpacity") if style.get("backgroundOpacity") is not None else 0.8)
+        border_rad = float(style.get("borderRadius") if style.get("borderRadius") is not None else 10.0)
 
-        glow_enabled = bool(style.get("glowEnabled", False))
-        glow_rgba = _argb_to_rgba(style.get("glowColor") or style.get("glowColorArgb"), (0, 229, 255, 255))
-        glow_rad = float(style.get("glowRadius") or 10.0)
-        glow_int = float(style.get("glowIntensity") or 0.8)
-        active_rgba = _argb_to_rgba(style.get("activeWordColor") or style.get("highlightColor"), (251, 227, 95, 255))
+        glow_enabled = bool(style.get("glowEnabled", True))
+        glow_style = str(style.get("glowStyle") or "softHalo").strip()
+        glow_rgba = _argb_to_rgba(style.get("glowColorArgb") if style.get("glowColorArgb") is not None else style.get("glowColor"), (0, 229, 255, 255))
+        glow_rad = float(style.get("glowRadius") if style.get("glowRadius") is not None else 12.0)
+        glow_int = float(style.get("glowIntensity") if style.get("glowIntensity") is not None else 0.85)
+        active_rgba = _argb_to_rgba(style.get("activeWordColor") or style.get("glowColorArgb"), (251, 227, 95, 255))
 
-        cx = rel_x * self.width + dx
-        cy = rel_y * self.height + dy
         self._draw_styled_text_block(
             canvas=canvas,
             text=text,
-            cx=cx,
-            cy=cy,
+            rel_x=rel_x,
+            rel_y=rel_y,
+            dx=dx,
+            dy=dy,
             font=font,
             text_rgba=text_rgba,
             stroke_rgba=stroke_rgba,
             stroke_w=stroke_w,
+            outline_style=str(style.get("outlineStyle") or "solid"),
             show_bg=show_bg,
             bg_rgba=bg_rgba,
             bg_opacity=bg_op,
             border_radius=border_rad,
             glow_enabled=glow_enabled,
+            glow_style=glow_style,
             glow_rgba=glow_rgba,
             glow_radius=glow_rad,
             glow_intensity=glow_int,
+            t_sec=t,
             alpha_mult=alpha_m,
+            rot_deg=rot_d,
             active_word=active_word,
             active_word_rgba=active_rgba,
+            anim_type=anim,
             align=str(style.get("textAlign") or "center").lower(),
         )
 
@@ -738,213 +1448,470 @@ class OverlayFrameRenderer:
             if not (st <= t <= en):
                 return
             local_t = t - st
-            dur = max(0.1, en - st)
+            dur = max(0.15, en - st)
         else:
             local_t = t
             dur = self.duration_sec
 
-        anim = str(tx.get("animType") or "none").lower()
+        anim = self._style_anim_type(tx)
         text = str(tx.get("displayText") or tx.get("text") or "")
         graphemes = tx.get("graphemeSteps")
-        if isinstance(graphemes, list) and graphemes and ("typewriter" in anim or "letter" in anim):
+        if isinstance(graphemes, list) and graphemes and (
+            self._style_anim_pattern(tx) == "byLetter" or anim in self.LETTER_REVEAL_ANIMS
+        ):
             idx = int(_clamp((local_t / max(0.2, min(dur, 2.5))) * len(graphemes), 0, len(graphemes) - 1))
             text = str(graphemes[idx])
 
-        scale_m, dx, dy, alpha_m = self._compute_anim_transform(anim, local_t, dur)
+        scale_m, dx, dy, alpha_m, rot_d = self._compute_text_anim_transform(anim, local_t, dur)
         font_px = float(tx.get("fontSize") or 26.0) * self.scale * scale_m
         font = self._resolve_font(tx, int(round(font_px)))
 
-        text_rgba = _argb_to_rgba(tx.get("textColorArgb") or tx.get("textColor"), (255, 255, 255, 255))
+        text_rgba = _argb_to_rgba(tx.get("textColorArgb") if tx.get("textColorArgb") is not None else tx.get("textColor"), (255, 255, 255, 255))
         text_rgba = self._apply_color_wave(
             text_rgba,
             str(tx.get("colorWaveId") or "none"),
             float(tx.get("colorWaveSpeed") or 1.0),
             t,
         )
-        stroke_rgba = _argb_to_rgba(tx.get("strokeColorArgb") or tx.get("strokeColor"), (0, 0, 0, 255))
-        stroke_w = float(tx.get("strokeWidth") or 2.0) * self.scale * 0.65
-        bg_rgba = _argb_to_rgba(tx.get("backgroundColorArgb") or tx.get("backgroundColor"), (0, 0, 0, 255))
+        stroke_rgba = _argb_to_rgba(tx.get("strokeColorArgb") if tx.get("strokeColorArgb") is not None else tx.get("strokeColor"), (0, 0, 0, 255))
+        stroke_w = float(tx.get("strokeWidth") if tx.get("strokeWidth") is not None else 2.0) * self.scale * 0.65
+        bg_rgba = _argb_to_rgba(tx.get("backgroundColorArgb") if tx.get("backgroundColorArgb") is not None else tx.get("backgroundColor"), (0, 0, 0, 204))
 
         self._draw_styled_text_block(
             canvas=canvas,
             text=text,
-            cx=float(tx.get("x") or 0.5) * self.width + dx,
-            cy=float(tx.get("y") or 0.5) * self.height + dy,
+            rel_x=float(tx.get("x") if tx.get("x") is not None else 0.5),
+            rel_y=float(tx.get("y") if tx.get("y") is not None else 0.35),
+            dx=dx,
+            dy=dy,
             font=font,
             text_rgba=text_rgba,
             stroke_rgba=stroke_rgba,
             stroke_w=stroke_w,
+            outline_style=str(tx.get("outlineStyle") or "solid"),
             show_bg=bool(tx.get("showBackgroundBox", False)),
             bg_rgba=bg_rgba,
-            bg_opacity=float(tx.get("backgroundOpacity") or 0.55),
-            border_radius=float(tx.get("borderRadius") or 10.0),
+            bg_opacity=float(tx.get("backgroundOpacity") if tx.get("backgroundOpacity") is not None else 0.55),
+            border_radius=float(tx.get("borderRadius") if tx.get("borderRadius") is not None else 10.0),
             glow_enabled=bool(tx.get("glowEnabled", False)),
-            glow_rgba=_argb_to_rgba(tx.get("glowColorArgb") or tx.get("glowColor"), (0, 229, 255, 255)),
-            glow_radius=float(tx.get("glowRadius") or 8.0),
-            glow_intensity=float(tx.get("glowIntensity") or 0.8),
+            glow_style=str(tx.get("glowStyle") or "softHalo"),
+            glow_rgba=_argb_to_rgba(tx.get("glowColorArgb") if tx.get("glowColorArgb") is not None else tx.get("glowColor"), (0, 229, 255, 255)),
+            glow_radius=float(tx.get("glowRadius") if tx.get("glowRadius") is not None else 8.0),
+            glow_intensity=float(tx.get("glowIntensity") if tx.get("glowIntensity") is not None else 0.8),
+            t_sec=t,
             alpha_mult=alpha_m,
+            rot_deg=rot_d,
+            anim_type=anim,
             align=str(tx.get("textAlign") or "center").lower(),
         )
 
     def _draw_shape(self, canvas: Image.Image, sh: Dict[str, Any], t: float) -> None:
+        if not bool(sh.get("isVisible", True)):
+            return
         if not bool(sh.get("isVisibleAlways", True)):
             st = float(sh.get("startSeconds") or 0.0)
             en = float(sh.get("endSeconds") or self.duration_sec)
             if not (st <= t <= en):
                 return
-            local_t, dur = t - st, max(0.1, en - st)
+            start_s = st
         else:
-            local_t, dur = t, self.duration_sec
+            start_s = 0.0
 
-        scale_m, dx, dy, alpha_m = self._compute_anim_transform(str(sh.get("animation") or "none"), local_t, dur)
-        w = max(8, int(round(float(sh.get("widthFactor") or 0.35) * self.width * scale_m)))
-        h = max(8, int(round(float(sh.get("heightFactor") or 0.16) * self.height * scale_m)))
-        opacity = _clamp(float(sh.get("opacity") or 1.0) * alpha_m, 0.0, 1.0)
-        if opacity <= 0.01:
+        w_frac = _clamp(float(sh.get("width") if sh.get("width") is not None else (sh.get("widthFactor") or 0.42)), 0.05, 0.98)
+        h_frac = _clamp(float(sh.get("height") if sh.get("height") is not None else (sh.get("heightFactor") or 0.20)), 0.025, 0.98)
+        base_w = max(16, int(round(self.width * w_frac)))
+        base_h = max(8, int(round(self.height * h_frac)))
+
+        anim_type = str(sh.get("animationType") or sh.get("animation") or "none").strip()
+        anim_speed = float(sh.get("animationSpeed") or 1.0)
+        a_alpha, sx, sy, dx, dy, a_rot = _compute_element_anim_state(
+            anim_type, t, start_s, anim_speed, float(base_w), float(base_h), self.scale
+        )
+        eff_op = _clamp(float(sh.get("opacity") if sh.get("opacity") is not None else 0.88) * a_alpha, 0.0, 1.0)
+        if eff_op <= 0.01:
             return
 
-        fill_rgba = _argb_to_rgba(sh.get("fillColor") or sh.get("color") or sh.get("accentColor"), (99, 102, 241, 220))
-        stroke_rgba = _argb_to_rgba(sh.get("strokeColor") or sh.get("borderColor"), (255, 255, 255, 255))
-        stroke_w = max(0, int(round(float(sh.get("strokeWidth") or 2.0) * self.scale)))
-        fill_c = (fill_rgba[0], fill_rgba[1], fill_rgba[2], int(fill_rgba[3] * opacity))
-        stroke_c = (stroke_rgba[0], stroke_rgba[1], stroke_rgba[2], int(stroke_rgba[3] * opacity))
+        w = max(8, int(round(base_w * sx)))
+        h = max(8, int(round(base_h * sy)))
+        fill_rgba = _argb_to_rgba(sh.get("fillColorArgb") if sh.get("fillColorArgb") is not None else sh.get("fillColor"), (99, 102, 241, 224))
+        stroke_rgba = _argb_to_rgba(sh.get("strokeColorArgb") if sh.get("strokeColorArgb") is not None else sh.get("strokeColor"), (255, 255, 255, 255))
+        stroke_w = max(0, int(round(float(sh.get("strokeWidth") or 0.0) * self.scale)))
+        corner_rad = int(round(float(sh.get("cornerRadius") if sh.get("cornerRadius") is not None else 14.0) * self.scale))
 
-        elem_id = str(sh.get("elementId") or sh.get("shapeType") or "rect").lower()
-        layer = Image.new("RGBA", (w + 16, h + 16), (0, 0, 0, 0))
+        fill_c = (fill_rgba[0], fill_rgba[1], fill_rgba[2], int(fill_rgba[3] * eff_op))
+        stroke_c = (stroke_rgba[0], stroke_rgba[1], stroke_rgba[2], int(stroke_rgba[3] * eff_op))
+
+        pad = max(16, int(round((16 + stroke_w * 2) * self.scale)))
+        layer = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
-        box = (8, 8, w + 8, h + 8)
+        box = (pad, pad, pad + w, pad + h)
 
-        if "circle" in elem_id or "oval" in elem_id or "ring" in elem_id:
-            d.ellipse(box, fill=None if "ring" in elem_id else fill_c, outline=stroke_c if (stroke_w > 0 or "ring" in elem_id) else None, width=max(stroke_w, 4 if "ring" in elem_id else 0))
-        elif "star" in elem_id or "burst" in elem_id:
+        stype = str(sh.get("type") or sh.get("shapeType") or "roundedRect").strip().lower()
+        elem_id = str(sh.get("elementId") or "").strip().lower()
+        cx0, cy0 = pad + w * 0.5, pad + h * 0.5
+
+        if stype == "circle" or "circle" in elem_id or "oval" in elem_id:
+            d.ellipse(box, fill=fill_c, outline=stroke_c if stroke_w > 0 else None, width=stroke_w)
+        elif stype == "heart" or "heart" in elem_id:
+            d.polygon(_draw_heart_polygon(cx0, cy0, min(w, h) * 0.48), fill=fill_c, outline=stroke_c if stroke_w > 0 else None)
+        elif stype in ("star", "sparkle", "badge") or "star" in elem_id or "burst" in elem_id:
+            n_pts = 8 if stype == "sparkle" else (24 if stype == "badge" else 10)
+            inner_r = 0.28 if stype == "sparkle" else (0.78 if stype == "badge" else 0.44)
             pts = []
-            cx0, cy0 = (w + 16) / 2.0, (h + 16) / 2.0
-            rx, ry = w / 2.0, h / 2.0
-            n_pts = 10
             for i in range(n_pts):
-                ang = -math.pi / 2.0 + i * (math.tau / n_pts)
-                rr = 1.0 if i % 2 == 0 else 0.45
-                pts.append((cx0 + math.cos(ang) * rx * rr, cy0 + math.sin(ang) * ry * rr))
+                ang = -math.pi * 0.5 + i * (math.tau / n_pts)
+                rr = 1.0 if i % 2 == 0 else inner_r
+                pts.append((cx0 + math.cos(ang) * (w * 0.5) * rr, cy0 + math.sin(ang) * (h * 0.5) * rr))
             d.polygon(pts, fill=fill_c, outline=stroke_c if stroke_w > 0 else None)
-        elif "triangle" in elem_id or "arrow" in elem_id:
-            pts = [(8 + w / 2.0, 8), (8 + w, 8 + h), (8, 8 + h)]
+        elif stype == "triangle":
+            d.polygon([(cx0, pad), (pad + w, pad + h), (pad, pad + h)], fill=fill_c, outline=stroke_c if stroke_w > 0 else None)
+        elif stype == "diamond":
+            d.polygon([(cx0, pad), (pad + w, cy0), (cx0, pad + h), (pad, cy0)], fill=fill_c, outline=stroke_c if stroke_w > 0 else None)
+        elif stype in ("pentagon", "hexagon"):
+            sides = 5 if stype == "pentagon" else 6
+            pts = [
+                (cx0 + math.cos(-math.pi * 0.5 + i * (math.tau / sides)) * w * 0.5,
+                 cy0 + math.sin(-math.pi * 0.5 + i * (math.tau / sides)) * h * 0.5)
+                for i in range(sides)
+            ]
             d.polygon(pts, fill=fill_c, outline=stroke_c if stroke_w > 0 else None)
-        elif "frame" in elem_id or "border" in elem_id:
-            d.rounded_rectangle(box, radius=max(8, int(min(w, h) * 0.12)), fill=None, outline=fill_c, width=max(4, stroke_w * 2))
+        elif stype == "arrowright" or "arrow" in elem_id:
+            pts = [
+                (pad, pad + h * 0.25), (pad + w * 0.62, pad + h * 0.25),
+                (pad + w * 0.62, pad), (pad + w, cy0),
+                (pad + w * 0.62, pad + h), (pad + w * 0.62, pad + h * 0.75),
+                (pad, pad + h * 0.75),
+            ]
+            d.polygon(pts, fill=fill_c, outline=stroke_c if stroke_w > 0 else None)
+        elif stype == "line":
+            d.rounded_rectangle((pad, cy0 - max(2, h * 0.2), pad + w, cy0 + max(2, h * 0.2)), radius=max(2, h // 4), fill=fill_c)
+        elif stype == "pill":
+            d.rounded_rectangle(box, radius=max(2, min(w, h) // 2), fill=fill_c, outline=stroke_c if stroke_w > 0 else None, width=stroke_w)
+        elif stype == "rectangle":
+            d.rectangle(box, fill=fill_c, outline=stroke_c if stroke_w > 0 else None, width=stroke_w)
         else:
-            rad = int(min(w, h) * (0.48 if "pill" in elem_id or "badge" in elem_id else 0.16))
-            d.rounded_rectangle(box, radius=rad, fill=fill_c, outline=stroke_c if stroke_w > 0 else None, width=stroke_w)
+            d.rounded_rectangle(box, radius=min(corner_rad, min(w, h) // 2), fill=fill_c, outline=stroke_c if stroke_w > 0 else None, width=stroke_w)
 
-        rot = float(sh.get("rotation") or 0.0)
-        if abs(rot) > 0.01:
-            layer = layer.rotate(-math.degrees(rot) if abs(rot) <= 6.3 else -rot, expand=True, resample=Image.BICUBIC)
+        # Optional badgeText inside Canva catalog element
+        vspec = sh.get("vectorSpec") if isinstance(sh.get("vectorSpec"), dict) else {}
+        badge_txt = str(vspec.get("badgeText") or "").strip()
+        if badge_txt:
+            b_font = self._resolve_font({}, int(max(12, min(w, h) * float(vspec.get("badgeFontScale") or 0.42))))
+            bb = d.textbbox((0, 0), badge_txt, font=b_font)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            acc_c = _argb_to_rgba(sh.get("accentColorArgb"), (255, 255, 255, 255))
+            d.text((cx0 - tw * 0.5 - bb[0], cy0 - th * 0.5 - bb[1]), badge_txt, font=b_font, fill=(acc_c[0], acc_c[1], acc_c[2], int(255 * eff_op)))
 
-        cx = float(sh.get("x") or 0.5) * self.width + dx
-        cy = float(sh.get("y") or 0.5) * self.height + dy
-        canvas.alpha_composite(layer, (int(round(cx - layer.width / 2.0)), int(round(cy - layer.height / 2.0))))
+        style_preset = str(sh.get("stylePreset") or "none").strip()
+        if style_preset not in ("", "none"):
+            _draw_style_frame(
+                layer, box, style_preset,
+                _argb_to_rgba(sh.get("styleColorArgb"), (0, 229, 255, 255)),
+                float(sh.get("styleStrength") or 0.75),
+                stype == "circle", float(corner_rad), self.scale,
+            )
+
+        if bool(sh.get("flipHorizontal", False)):
+            layer = ImageOps.mirror(layer)
+        if bool(sh.get("flipVertical", False)):
+            layer = ImageOps.flip(layer)
+
+        total_rot = float(sh.get("rotationDeg") if sh.get("rotationDeg") is not None else (sh.get("rotation") or 0.0)) + a_rot
+        if abs(total_rot) > 0.1:
+            layer = layer.rotate(-total_rot, expand=True, resample=Image.BICUBIC)
+
+        cx = _aligned_center(float(sh.get("x") if sh.get("x") is not None else 0.5), float(self.width), float(base_w)) + dx
+        cy = _aligned_center(float(sh.get("y") if sh.get("y") is not None else 0.45), float(self.height), float(base_h)) + dy
+        canvas.alpha_composite(layer, (int(round(cx - layer.width * 0.5)), int(round(cy - layer.height * 0.5))))
 
     def _draw_image_overlay(self, canvas: Image.Image, m: Dict[str, Any], t: float) -> None:
+        if not bool(m.get("isVisible", True)):
+            return
         if not bool(m.get("isVisibleAlways", True)):
             st = float(m.get("startSeconds") or 0.0)
             en = float(m.get("endSeconds") or self.duration_sec)
             if not (st <= t <= en):
                 return
-            local_t, dur = t - st, max(0.1, en - st)
+            start_s = st
         else:
-            local_t, dur = t, self.duration_sec
+            start_s = 0.0
 
         im = self._load_image_asset(str(m.get("assetKey") or ""))
         if im is None:
             return
 
-        scale_m, dx, dy, alpha_m = self._compute_anim_transform(str(m.get("animation") or "none"), local_t, dur)
-        opacity = _clamp(float(m.get("opacity") or 1.0) * alpha_m, 0.0, 1.0)
-        if opacity <= 0.01:
+        # 1. Source Crop (`cropLeft`, `cropTop`, `cropRight`, `cropBottom`)
+        cl = _clamp(float(m.get("cropLeft") or 0.0), 0.0, 0.96)
+        ct = _clamp(float(m.get("cropTop") or 0.0), 0.0, 0.96)
+        cr = _clamp(float(m.get("cropRight") if m.get("cropRight") is not None else 1.0), cl + 0.04, 1.0)
+        cb = _clamp(float(m.get("cropBottom") if m.get("cropBottom") is not None else 1.0), ct + 0.04, 1.0)
+        if cl > 0.002 or ct > 0.002 or cr < 0.998 or cb < 0.998:
+            im = im.crop((
+                int(round(im.width * cl)),
+                int(round(im.height * ct)),
+                max(1, int(round(im.width * cr))),
+                max(1, int(round(im.height * cb))),
+            ))
+
+        # 2. Exact Mobile Scale (`scale` fraction of outWidth, 0.04..3.0!)
+        scale_frac = _clamp(float(m.get("scale") if m.get("scale") is not None else (m.get("widthFactor") or 0.34)), 0.04, 3.0)
+        is_circle = bool(m.get("isCircle", False))
+        box_w = max(12.0, self.width * scale_frac)
+        aspect = im.height / max(1.0, float(im.width))
+        box_h = box_w if is_circle else (box_w * aspect)
+
+        anim_type = str(m.get("animationType") or m.get("animation") or "none").strip()
+        anim_speed = float(m.get("animationSpeed") or 1.0)
+        a_alpha, sx, sy, dx, dy, a_rot = _compute_element_anim_state(
+            anim_type, t, start_s, anim_speed, box_w, box_w, self.scale
+        )
+        eff_op = _clamp(float(m.get("opacity") if m.get("opacity") is not None else 1.0) * a_alpha, 0.0, 1.0)
+        if eff_op <= 0.01:
             return
 
-        wf = float(m.get("widthFactor") or 0.35)
-        target_w = max(12, int(round(wf * self.width * scale_m)))
-        aspect = im.height / max(1.0, float(im.width))
-        target_h = max(12, int(round(target_w * aspect)))
-        img = im.resize((target_w, target_h), Image.LANCZOS)
+        target_w = max(8, int(round(box_w * sx)))
+        target_h = max(8, int(round(box_h * sy)))
 
-        if opacity < 0.99:
+        # Cover-fit into circle if isCircle, else direct aspect-exact resize
+        if is_circle:
+            img = ImageOps.fit(im, (target_w, target_h), method=Image.LANCZOS)
+        else:
+            img = im.resize((target_w, target_h), Image.LANCZOS)
+
+        # 3. Optional Chroma Key
+        if bool(m.get("chromaKeyEnabled", False)):
+            ck_rgba = _argb_to_rgba(m.get("chromaKeyColorArgb") if m.get("chromaKeyColorArgb") is not None else m.get("chromaKeyColor"), (0, 208, 64, 255))
+            img = _apply_chroma_key_rgba(
+                img,
+                ck_rgba,
+                float(m.get("chromaKeyIntensity") if m.get("chromaKeyIntensity") is not None else 0.42),
+                float(m.get("chromaKeySpill") if m.get("chromaKeySpill") is not None else 0.55),
+            )
+
+        # 4. Pixel Photo Effect (`photoEffect`)
+        photo_fx = str(m.get("photoEffect") or "none").strip()
+        photo_fx_k = float(m.get("photoEffectIntensity") if m.get("photoEffectIntensity") is not None else 0.70)
+        if photo_fx not in ("", "none"):
+            img = _apply_photo_effect_image(img, photo_fx, photo_fx_k, t)
+
+        # 5. Flip H/V
+        if bool(m.get("flipHorizontal", False)):
+            img = ImageOps.mirror(img)
+        if bool(m.get("flipVertical", False)):
+            img = ImageOps.flip(img)
+
+        # 6. Rounded Corners / Circle / Geometric Mask
+        border_rad_px = float(m.get("borderRadius") if m.get("borderRadius") is not None else 12.0) * self.scale
+        mask_shape = str(m.get("maskShape") or "none").strip()
+        mask_invert = bool(m.get("maskInvert", False))
+        if is_circle or border_rad_px > 1.0 or mask_shape not in ("", "none"):
+            mask = _build_mask_image(img.width, img.height, is_circle, border_rad_px, mask_shape, mask_invert)
             r, g, b, a = img.split()
-            a = a.point(lambda v: int(v * opacity))
+            a = ImageChops.multiply(a, mask)
             img = Image.merge("RGBA", (r, g, b, a))
 
-        rot = float(m.get("rotation") or 0.0)
-        if abs(rot) > 0.005:
-            deg = math.degrees(rot) if abs(rot) <= 6.3 else rot
-            img = img.rotate(-deg, expand=True, resample=Image.BICUBIC)
+        # 7. Style Frame & Luminous Photo Effect Overlay (in padded box so glow/polaroid never clips)
+        style_preset = str(m.get("stylePreset") or "none").strip()
+        style_k = float(m.get("styleStrength") if m.get("styleStrength") is not None else 0.75)
+        style_rgba = _argb_to_rgba(m.get("styleColorArgb"), (255, 255, 255, 255))
 
-        cx = float(m.get("x") or 0.5) * self.width + dx
-        cy = float(m.get("y") or 0.5) * self.height + dy
-        canvas.alpha_composite(img, (int(round(cx - img.width / 2.0)), int(round(cy - img.height / 2.0))))
+        pad = max(12, int(round(18 * self.scale)))
+        extra_bot = int(round((14 + 12 * style_k) * self.scale)) if style_preset == "polaroid" else 0
+        framed = Image.new("RGBA", (img.width + pad * 2, img.height + pad * 2 + extra_bot), (0, 0, 0, 0))
+        if style_preset == "polaroid":
+            p_pad = max(6, int(round((6 + 4 * style_k) * self.scale)))
+            fd = ImageDraw.Draw(framed)
+            fd.rounded_rectangle(
+                (pad - p_pad, pad - p_pad, pad + img.width + p_pad, pad + img.height + extra_bot + p_pad),
+                radius=max(3, int(4 * self.scale)),
+                fill=(250, 246, 238, 255),
+            )
+        framed.alpha_composite(img, (pad, pad))
+
+        img_rect = (pad, pad, pad + img.width, pad + img.height)
+        if photo_fx not in ("", "none"):
+            _draw_photo_effect_overlay(framed, img_rect, photo_fx, photo_fx_k, t, self.scale)
+        if style_preset not in ("", "none") and style_preset != "polaroid":
+            _draw_style_frame(framed, img_rect, style_preset, style_rgba, style_k, is_circle, border_rad_px, self.scale)
+
+        if eff_op < 0.99:
+            r, g, b, a = framed.split()
+            a = a.point(lambda v: int(v * eff_op))
+            framed = Image.merge("RGBA", (r, g, b, a))
+
+        # 8. Rotation (`rotationDeg` + animation rotation)
+        rot_deg = float(m.get("rotationDeg") if m.get("rotationDeg") is not None else (m.get("rotation") or 0.0)) + a_rot
+        if abs(rot_deg) > 0.1:
+            framed = framed.rotate(-rot_deg, expand=True, resample=Image.BICUBIC)
+
+        # Exact NativeSceneOverlayRenderer center placement: x * outW + dx, y * outH + dy
+        cx = _clamp(float(m.get("x") if m.get("x") is not None else 0.5), 0.0, 1.0) * self.width + dx
+        cy = _clamp(float(m.get("y") if m.get("y") is not None else 0.25), 0.0, 1.0) * self.height + dy
+        canvas.alpha_composite(framed, (int(round(cx - framed.width * 0.5)), int(round(cy - framed.height * 0.5))))
 
     def _draw_visual_effect(self, canvas: Image.Image, t: float) -> None:
         fx = self._effect_type
-        inten = self._effect_intensity
-        if fx in ("", "none") or inten <= 0.01:
+        fxl = fx.lower()
+        k = self._effect_intensity
+        if fxl in ("", "none") or k <= 0.02:
             return
 
-        layer = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
+        w, h = self.width, self.height
+        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
 
-        if any(k in fx for k in ("snow", "bokeh", "sparkle", "star", "fire", "ember", "confetti", "bubble", "petal", "heart")):
+        # 1. Cinema Letterbox Bars
+        if fxl == "cinemabars":
+            bar_h = int(round(h * (0.06 + 0.09 * k)))
+            d.rectangle((0, 0, w, bar_h), fill=(0, 0, 0, 255))
+            d.rectangle((0, h - bar_h, w, h), fill=(0, 0, 0, 255))
+            canvas.alpha_composite(layer)
+            return
+
+        # 2. Love / Heart / BokehLove Effects
+        if fxl in ("loveeffect", "hearteffect", "bokehlove"):
+            if fxl == "loveeffect":
+                d.rectangle((0, 0, w, h), fill=(255, 77, 141, int(45 * k)))
+            palette = [(255, 23, 68), (255, 64, 129), (251, 113, 133), (255, 160, 200)]
+            cnt = int(14 + 16 * k)
+            for i in range(cnt):
+                spd = 0.08 + (i % 5) * 0.025
+                yn = 1.08 - ((_hash_f(i * 41.7) + t * spd) % 1.18)
+                xn = (_hash_f(i * 13.9) + math.sin(t * 1.8 + i * 1.3) * 0.045) % 1.0
+                al = int(_clamp(210 * k, 35, 235))
+                col = (*palette[i % len(palette)], al)
+                hr = (6.0 + (i % 5) * 3.0) * (0.65 + 0.5 * k) * self.scale
+                if fxl == "bokehlove" and i % 2 == 1:
+                    d.ellipse((xn * w - hr * 1.4, yn * h - hr * 1.4, xn * w + hr * 1.4, yn * h + hr * 1.4), fill=(col[0], col[1], col[2], int(al * 0.45)))
+                else:
+                    d.polygon(_draw_heart_polygon(xn * w, yn * h, hr), fill=col)
+
+        # 3. Rain / Sad Effects
+        elif any(key in fxl for key in ("rain", "sad", "water")):
+            if fxl == "sadeffect":
+                d.rectangle((0, 0, w, h), fill=(15, 28, 56, int(72 * k)))
             for p in self._particles:
-                if "fire" in fx or "ember" in fx or "bubble" in fx:
-                    py = (p["y"] - t * p["speed"] * 0.45) % 1.0
+                py = (p["y"] + t * p["speed"] * 1.65) % 1.0
+                px = p["x"]
+                x, y = px * w, py * h
+                length = (16 + 26 * p["size"]) * self.scale
+                al = int(_clamp(175 * k, 35, 210))
+                d.line((x, y, x - 3 * self.scale, y + length), fill=(180, 220, 255, al), width=max(1, int(1.6 * self.scale)))
+
+        # 4. Lightning Storm
+        elif "lightning" in fxl:
+            pulse = math.sin(t * 7.5)
+            if pulse > 0.55:
+                d.rectangle((0, 0, w, h), fill=(210, 235, 255, int(65 * k * (pulse - 0.55) * 2.2)))
+                bx = w * (0.25 + 0.5 * _hash_f(int(t * 5)))
+                pts = [(bx, 0)]
+                for s in range(1, 9):
+                    bx += (_hash_f(s * 19.1 + int(t * 6)) - 0.5) * w * 0.16
+                    pts.append((bx, h * (s / 8.0)))
+                d.line(pts, fill=(235, 250, 255, int(240 * k)), width=max(2, int(4 * self.scale)))
+
+        # 5. Music Equalizer / Dancing / Beat Flash
+        elif fxl in ("musiceffect", "dancingeffect", "beatflash", "vignettepulse"):
+            beat = (0.5 + 0.5 * math.sin(t * 7.5)) ** 2
+            if fxl in ("beatflash", "dancingeffect"):
+                r, g, b = colorsys.hsv_to_rgb((t * 0.35) % 1.0, 0.85, 1.0)
+                d.rectangle((0, 0, w, h), fill=(int(r * 255), int(g * 255), int(b * 255), int(55 * k * beat)))
+            if fxl in ("musiceffect", "dancingeffect"):
+                bars = 18
+                bw = w / float(bars)
+                for i in range(bars):
+                    amp = 0.25 + 0.75 * abs(math.sin(t * 6.5 + i * 0.75))
+                    bh = int(h * (0.04 + 0.14 * k) * amp)
+                    r, g, b = colorsys.hsv_to_rgb((i / bars + t * 0.2) % 1.0, 0.9, 1.0)
+                    d.rounded_rectangle(
+                        (int(i * bw + 3), h - bh - int(8 * self.scale), int((i + 1) * bw - 3), h - int(4 * self.scale)),
+                        radius=max(2, int(3 * self.scale)),
+                        fill=(int(r * 255), int(g * 255), int(b * 255), int(195 * k)),
+                    )
+            if fxl == "vignettepulse":
+                pad = int(round((14 + 22 * beat) * k * self.scale))
+                d.rectangle((0, 0, w, h), outline=(0, 0, 0, int(160 * k)), width=max(4, pad * 2))
+                layer = layer.filter(ImageFilter.GaussianBlur(radius=max(4.0, 12.0 * self.scale)))
+
+        # 6. Happy / Sunbeams / Light Leak / Dream Glow / Aurora
+        elif fxl in ("happyeffect", "dreamglow", "lightleak", "godrays", "prismrays", "aurorawaves", "anamorphicflare", "bloomhalation", "goldenrelight", "filmburn"):
+            shift = math.sin(t * 1.4) * w * 0.08
+            if fxl == "aurorawaves":
+                for i in range(4):
+                    col = [(40, 255, 175), (0, 210, 255), (168, 85, 247), (52, 211, 153)][i]
+                    yy = h * (0.12 + i * 0.11) + math.sin(t * 1.6 + i) * 28 * self.scale
+                    d.ellipse((-w * 0.2, yy - 60 * self.scale, w * 1.2, yy + 60 * self.scale), fill=(*col, int(65 * k)))
+                layer = layer.filter(ImageFilter.GaussianBlur(radius=max(4.0, 14.0 * self.scale)))
+            else:
+                warm = (255, 215, 100, int(85 * k)) if fxl not in ("anamorphicflare",) else (70, 210, 255, int(90 * k))
+                d.ellipse((w * 0.35 + shift, -h * 0.18, w * 1.25 + shift, h * 0.45), fill=warm)
+                d.ellipse((-w * 0.25 - shift, h * 0.62, w * 0.55 - shift, h * 1.18), fill=(255, 120, 180, int(55 * k)))
+                layer = layer.filter(ImageFilter.GaussianBlur(radius=max(4.0, 18.0 * self.scale)))
+
+        # 7. Tech / Cyber Glitch / Hologram / Matrix / VHS / CRT / Camcorder / Film
+        elif any(key in fxl for key in ("matrix", "vhs", "crt", "glitch", "tech", "holo", "scanline", "camcorder", "film", "dust", "static", "chromatic", "cyber")):
+            if "matrix" in fxl:
+                for p in self._particles:
+                    py = (p["y"] + t * p["speed"] * 1.45) % 1.0
+                    x, y = p["x"] * w, py * h
+                    ln = (24 + 42 * p["size"]) * self.scale
+                    d.line((x, y, x, y + ln), fill=(35, 255, 110, int(190 * k)), width=max(1, int(2.2 * self.scale)))
+            elif "camcorder" in fxl:
+                pad = int(18 * self.scale)
+                d.rounded_rectangle((pad, pad, w - pad, h - pad), radius=int(6 * self.scale), outline=(255, 255, 255, int(150 * k)), width=max(1, int(2 * self.scale)))
+                if (int(t * 2.0) & 1) == 0:
+                    d.ellipse((pad + 12 * self.scale, pad + 12 * self.scale, pad + 26 * self.scale, pad + 26 * self.scale), fill=(239, 68, 68, 240))
+                rec_font = self._resolve_font({}, int(max(14, 14 * self.scale)))
+                d.text((pad + 32 * self.scale, pad + 10 * self.scale), f"REC 00:{int(t) // 60:02d}:{int(t) % 60:02d}", font=rec_font, fill=(255, 255, 255, 230))
+            else:
+                # Scanlines + glitch bars / film scratches
+                step = max(4, int(round(6 * self.scale)))
+                sa = int(_clamp(72 * k, 18, 110))
+                for yy in range(0, h, step):
+                    d.line((0, yy, w, yy), fill=(0, 0, 0, sa), width=max(1, step // 3))
+                if any(g in fxl for g in ("glitch", "cyber", "chromatic", "holo", "static", "scanline")):
+                    for i in range(int(4 + 6 * k)):
+                        if _hash_f(i * 11.3 + int(t * 12)) > 0.45:
+                            by = int(_hash_f(i * 23.7 + int(t * 10)) * h)
+                            bh = max(2, int((4 + 12 * _hash_f(i * 7.9)) * self.scale))
+                            col = (0, 229, 255, int(115 * k)) if i % 2 == 0 else (255, 35, 130, int(115 * k))
+                            d.rectangle((0, by, w, by + bh), fill=col)
+
+        # 8. Neon Frame / Drip Glow / Mirror Glow
+        elif fxl in ("neonframe", "dripglow", "mirrorglow", "neonduotone"):
+            pad = int(round(12 * self.scale))
+            r, g, b = colorsys.hsv_to_rgb((t * 0.25) % 1.0, 0.92, 1.0)
+            col = (int(r * 255), int(g * 255), int(b * 255), int(225 * k))
+            d.rounded_rectangle((pad, pad, w - pad, h - pad), radius=int(22 * self.scale), outline=col, width=max(3, int(6 * self.scale)))
+            layer = layer.filter(ImageFilter.GaussianBlur(radius=max(1.5, 3.0 * self.scale)))
+
+        # 9. Snowfall, Sparkle Bokeh, Golden Dust, Sakura Petals, Starfield, Natural, Child, Studying, Running, etc.
+        else:
+            for p in self._particles:
+                if any(u in fxl for u in ("fire", "ember", "bubble", "sparkle", "golden", "study")):
+                    py = (p["y"] - t * p["speed"] * 0.42) % 1.0
                     px = (p["x"] + math.sin(t * 2.0 + p["phase"]) * 0.03) % 1.0
                 else:
-                    py = (p["y"] + t * p["speed"] * 0.38) % 1.0
+                    py = (p["y"] + t * p["speed"] * 0.36) % 1.0
                     px = (p["x"] + math.sin(t * 1.5 + p["phase"]) * 0.025) % 1.0
-
-                x = px * self.width
-                y = py * self.height
-                rad = max(2.0, p["size"] * (14.0 if "bokeh" in fx else 5.5) * self.scale * (0.6 + 0.6 * inten))
-                twinkle = 0.55 + 0.45 * math.sin(t * 4.5 + p["phase"])
-                alpha = int(_clamp(210 * inten * twinkle, 25, 235))
-
-                if "fire" in fx or "ember" in fx:
-                    col = (255, int(110 + 120 * p["hue"]), 25, alpha)
-                elif "confetti" in fx:
-                    r, g, b = colorsys.hsv_to_rgb(p["hue"], 0.9, 1.0)
-                    col = (int(r * 255), int(g * 255), int(b * 255), alpha)
-                elif "petal" in fx or "heart" in fx:
-                    col = (255, int(130 + 60 * p["hue"]), 175, alpha)
-                elif "sparkle" in fx or "star" in fx:
-                    col = (255, 245, 190, alpha)
+                x, y = px * w, py * h
+                rad = max(2.0, p["size"] * (12.0 if "bokeh" in fxl else 5.0) * self.scale * (0.6 + 0.6 * k))
+                tw = 0.55 + 0.45 * math.sin(t * 4.2 + p["phase"])
+                al = int(_clamp(215 * k * tw, 30, 235))
+                if any(c in fxl for c in ("sakura", "cherry", "petal")):
+                    col = (255, int(165 + 45 * p["hue"]), 205, al)
+                elif any(c in fxl for c in ("natural", "environment")):
+                    col = (120, int(210 + 40 * p["hue"]), 110, al)
+                elif any(c in fxl for c in ("child", "confetti")):
+                    r, g, b = colorsys.hsv_to_rgb(p["hue"], 0.92, 1.0)
+                    col = (int(r * 255), int(g * 255), int(b * 255), al)
+                elif any(c in fxl for c in ("sparkle", "golden", "star")):
+                    col = (255, 244, 180, al)
                 else:
-                    col = (240, 248, 255, int(alpha * (0.45 if "bokeh" in fx else 0.9)))
-
+                    col = (240, 248, 255, int(al * (0.48 if "bokeh" in fxl else 0.92)))
                 d.ellipse((x - rad, y - rad, x + rad, y + rad), fill=col)
-
-            if "bokeh" in fx:
+            if "bokeh" in fxl:
                 layer = layer.filter(ImageFilter.GaussianBlur(radius=max(2.0, 4.0 * self.scale)))
-
-        elif "rain" in fx or "matrix" in fx:
-            col = (40, 255, 110, int(180 * inten)) if "matrix" in fx else (200, 225, 255, int(150 * inten))
-            for p in self._particles:
-                py = (p["y"] + t * p["speed"] * 1.4) % 1.0
-                px = p["x"]
-                x = px * self.width
-                y = py * self.height
-                length = (24 + 36 * p["size"]) * self.scale
-                d.line((x, y, x - (4 * self.scale if "rain" in fx else 0), y + length), fill=col, width=max(1, int(2 * self.scale)))
-
-        elif "vhs" in fx or "scanline" in fx or "retro" in fx or "crt" in fx:
-            step = max(4, int(round(6 * self.scale)))
-            a = int(_clamp(75 * inten, 15, 110))
-            for yy in range(0, self.height, step):
-                d.line((0, yy, self.width, yy), fill=(0, 0, 0, a), width=max(1, step // 3))
-
-        elif "neon" in fx or "frame" in fx or "border" in fx:
-            pad = int(round(12 * self.scale))
-            r, g, b = colorsys.hsv_to_rgb((t * 0.25) % 1.0, 0.9, 1.0)
-            col = (int(r * 255), int(g * 255), int(b * 255), int(210 * inten))
-            d.rounded_rectangle((pad, pad, self.width - pad, self.height - pad), radius=int(24 * self.scale), outline=col, width=max(3, int(6 * self.scale)))
-            layer = layer.filter(ImageFilter.GaussianBlur(radius=max(1.0, 2.0 * self.scale)))
 
         canvas.alpha_composite(layer)
 
@@ -980,18 +1947,22 @@ def _build_color_grade_filters(grade: Dict[str, Any]) -> List[str]:
         return []
     filters: List[str] = []
     brightness = float(grade.get("brightness") or 0.0)
-    contrast = float(grade.get("contrast") or 1.0)
-    saturation = float(grade.get("saturation") or 1.0)
+    contrast = float(grade.get("contrast") if grade.get("contrast") is not None else 1.0)
+    saturation = float(grade.get("saturation") if grade.get("saturation") is not None else 1.0)
     warmth = float(grade.get("warmth") or 0.0)
     tint = float(grade.get("tint") or 0.0)
     vignette = float(grade.get("vignette") or 0.0)
     fade = float(grade.get("fade") or 0.0)
+    hue_shift = float(grade.get("hueShift") or 0.0)
 
     if abs(brightness) > 0.01 or abs(contrast - 1.0) > 0.01 or abs(saturation - 1.0) > 0.01:
         b = _clamp(brightness, -0.6, 0.6)
         c = _clamp(contrast, 0.4, 2.2)
         s = _clamp(saturation, 0.0, 2.5)
         filters.append(f"eq=brightness={b:.3f}:contrast={c:.3f}:saturation={s:.3f}")
+
+    if abs(hue_shift) > 1.0:
+        filters.append(f"hue=h={_clamp(hue_shift, -180.0, 180.0):.1f}")
 
     if abs(warmth) > 0.02 or abs(tint) > 0.02:
         rs = _clamp(warmth * 0.28, -0.4, 0.4)
@@ -1018,7 +1989,7 @@ def _build_video_transform_filters(
     crop_t: float = 0.0,
     crop_r: float = 1.0,
     crop_b: float = 1.0,
-    rotation_deg: int = 0,
+    rotation_deg: float = 0.0,
     flip_h: bool = False,
     flip_v: bool = False,
     speed: float = 1.0,
@@ -1034,13 +2005,16 @@ def _build_video_transform_filters(
         ch = cb - ct
         vf.append(f"crop=iw*{cw:.5f}:ih*{ch:.5f}:iw*{cl:.5f}:ih*{ct:.5f}")
 
-    rot = int(rotation_deg) % 360
-    if rot == 90:
+    rot_i = int(round(rotation_deg)) % 360
+    if rot_i == 90:
         vf.append("transpose=1")
-    elif rot == 180:
+    elif rot_i == 180:
         vf.append("transpose=1,transpose=1")
-    elif rot == 270:
+    elif rot_i == 270:
         vf.append("transpose=2")
+    elif abs(rotation_deg) > 0.5:
+        rad = math.radians(rotation_deg)
+        vf.append(f"rotate={rad:.5f}:fillcolor=black")
 
     if flip_h:
         vf.append("hflip")
@@ -1103,7 +2077,7 @@ def burn_manifest(
     fit_mode = str(manifest.get("fitMode") or "contain").lower()
     mode = str(manifest.get("mode") or "video").lower()
     duration_sec = max(0.5, float(manifest.get("durationMs") or 0) / 1000.0)
-    dim_opacity = float(manifest.get("dimOpacity") or 0.30)
+    dim_opacity = float(manifest.get("dimOpacity") if manifest.get("dimOpacity") is not None else 0.30)
 
     encoder, gpu_label = detect_gpu_and_encoder(ffmpeg_bin)
     report(0.06, f"Initializing {gpu_label} ({width}x{height} @ {fps}fps)...")
@@ -1122,7 +2096,6 @@ def burn_manifest(
         if k in asset_paths and os.path.exists(asset_paths[k])
     ]
 
-    # Refine duration if manifest duration was 0
     if duration_sec <= 0.6:
         for cand in (audio_path, video_path):
             d = _probe_duration(cand, ffprobe_bin)
@@ -1130,6 +2103,17 @@ def burn_manifest(
                 duration_sec = d
         if duration_sec <= 0.6:
             duration_sec = 10.0
+
+    # If Audio+Photo project has bgPhotoAnimation / bgPhotoEffect, render animated photo inside OverlayFrameRenderer!
+    bg_photo_anim = str(scene_spec.get("bgPhotoAnimation") or "none").strip()
+    bg_photo_fx = str(scene_spec.get("bgPhotoEffect") or "none").strip()
+    render_bg_photos_in_overlay = (
+        bool(image_paths)
+        and not bg_segments
+        and not timeline_clips
+        and not (video_path and os.path.exists(video_path) and mode in ("video", "audio_video_bg"))
+        and (bg_photo_anim not in ("", "none") or bg_photo_fx not in ("", "none"))
+    )
 
     work_dir = tempfile.mkdtemp(prefix="ss_cloud_burn_")
     try:
@@ -1161,14 +2145,18 @@ def burn_manifest(
             seg_v_labels = []
             for idx_s, seg in enumerate(valid_bg_segs):
                 p = asset_paths[str(seg["assetKey"])]
-                trim_s = max(0.0, float(seg.get("trimStartMs") or 0) / 1000.0)
-                trim_e = float(seg.get("trimEndMs") or 0) / 1000.0
+                trim_s = max(0.0, _seconds_from_spec(seg, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                trim_e = _seconds_from_spec(seg, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                tl_start_s = max(0.0, _seconds_from_spec(seg, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
                 spd = _clamp(float(seg.get("speed") or 1.0), 0.25, 4.0)
-                loop_v = bool(seg.get("loopVideo", True))
-                seg_dur_ms = float(seg.get("durationMs") or 0)
-                seg_dur = seg_dur_ms / 1000.0 if seg_dur_ms > 100 else (
-                    max(0.2, (trim_e - trim_s) / spd) if trim_e > trim_s else duration_sec / max(1, len(valid_bg_segs))
+                loop_v = bool(seg.get("loop") if seg.get("loop") is not None else seg.get("loopVideo", True))
+                seg_dur = (
+                    max(0.2, (trim_e - trim_s) / spd)
+                    if trim_e > trim_s
+                    else duration_sec / max(1, len(valid_bg_segs))
                 )
+                if len(valid_bg_segs) == 1 and loop_v:
+                    seg_dur = duration_sec
 
                 in_args: List[str] = []
                 if loop_v:
@@ -1180,17 +2168,18 @@ def burn_manifest(
                 in_args.extend(["-i", p])
                 ii = add_input(in_args)
 
+                seg_fit = str(seg.get("fitMode") or fit_mode)
                 v_chain = _build_video_transform_filters(
                     width=width,
                     height=height,
-                    fit_mode=fit_mode,
+                    fit_mode=seg_fit,
                     crop_l=float(seg.get("cropLeft") or 0.0),
                     crop_t=float(seg.get("cropTop") or 0.0),
                     crop_r=float(seg.get("cropRight") if seg.get("cropRight") is not None else 1.0),
                     crop_b=float(seg.get("cropBottom") if seg.get("cropBottom") is not None else 1.0),
-                    rotation_deg=int(seg.get("rotationDegrees") or 0),
-                    flip_h=bool(seg.get("flipHorizontal", False)),
-                    flip_v=bool(seg.get("flipVertical", False)),
+                    rotation_deg=float(seg.get("rotationDeg") if seg.get("rotationDeg") is not None else (seg.get("rotationDegrees") or 0.0)),
+                    flip_h=bool(seg.get("flipH") if seg.get("flipH") is not None else seg.get("flipHorizontal", False)),
+                    flip_v=bool(seg.get("flipV") if seg.get("flipV") is not None else seg.get("flipVertical", False)),
                     speed=spd,
                     dim_opacity=float(seg.get("dimOpacity") if seg.get("dimOpacity") is not None else dim_opacity),
                 )
@@ -1199,17 +2188,23 @@ def burn_manifest(
                 filter_parts.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
                 seg_v_labels.append(f"[{lbl}]")
 
-                # Background video audio (respect volume & mute!)
+                # Background video audio (reads `muteAudio` & `volume` from toNativeSegmentMap!)
                 vol = float(seg.get("volume") if seg.get("volume") is not None else 0.0)
-                muted = bool(seg.get("isMuted", vol <= 0.001))
+                muted = bool(seg.get("muteAudio") if seg.get("muteAudio") is not None else seg.get("isMuted", vol <= 0.001))
                 if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
-                    tl_start_ms = max(0, int(seg.get("timelineStartMs") or 0))
+                    tl_start_ms = int(round(tl_start_s * 1000))
                     a_chain = [
                         f"atrim=duration={seg_dur * spd:.3f}",
                         "asetpts=PTS-STARTPTS",
                         _atempo_chain(spd),
                         f"volume={vol:.3f}",
                     ]
+                    fade_in_s = _seconds_from_spec(seg, "fadeInUs", "fadeInMs", "fadeInSeconds", 0.0)
+                    fade_out_s = _seconds_from_spec(seg, "fadeOutUs", "fadeOutMs", "fadeOutSeconds", 0.0)
+                    if fade_in_s > 0.05:
+                        a_chain.append(f"afade=t=in:st=0:d={fade_in_s:.2f}")
+                    if fade_out_s > 0.05 and seg_dur > fade_out_s:
+                        a_chain.append(f"afade=t=out:st={max(0.0, seg_dur - fade_out_s):.2f}:d={fade_out_s:.2f}")
                     if tl_start_ms > 0:
                         a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
                     a_lbl = f"bga{idx_s}"
@@ -1227,8 +2222,9 @@ def burn_manifest(
             clip_v_labels = []
             for idx_c, clip in enumerate(valid_tl_clips):
                 p = asset_paths[str(clip["assetKey"])]
-                trim_s = max(0.0, float(clip.get("trimStartMs") or 0) / 1000.0)
-                trim_e = float(clip.get("trimEndMs") or 0) / 1000.0
+                trim_s = max(0.0, _seconds_from_spec(clip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                trim_e = _seconds_from_spec(clip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                tl_start_s = max(0.0, _seconds_from_spec(clip, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
                 spd = _clamp(float(clip.get("speed") or 1.0), 0.25, 4.0)
                 in_args = []
                 if trim_s > 0.01:
@@ -1238,17 +2234,18 @@ def burn_manifest(
                 in_args.extend(["-i", p])
                 ii = add_input(in_args)
 
+                c_fit = str(clip.get("fitMode") or "") or fit_mode
                 v_chain = _build_video_transform_filters(
                     width=width,
                     height=height,
-                    fit_mode=fit_mode,
+                    fit_mode=c_fit,
                     crop_l=float(clip.get("cropLeft") or 0.0),
                     crop_t=float(clip.get("cropTop") or 0.0),
                     crop_r=float(clip.get("cropRight") if clip.get("cropRight") is not None else 1.0),
                     crop_b=float(clip.get("cropBottom") if clip.get("cropBottom") is not None else 1.0),
-                    rotation_deg=int(clip.get("rotationDegrees") or 0),
-                    flip_h=bool(clip.get("flipHorizontal", False)),
-                    flip_v=bool(clip.get("flipVertical", False)),
+                    rotation_deg=float(clip.get("rotationDeg") if clip.get("rotationDeg") is not None else (clip.get("rotationDegrees") or 0.0)),
+                    flip_h=bool(clip.get("flipH") if clip.get("flipH") is not None else clip.get("flipHorizontal", False)),
+                    flip_v=bool(clip.get("flipV") if clip.get("flipV") is not None else clip.get("flipVertical", False)),
                     speed=spd,
                 )
                 v_chain.append(f"fps={fps},setpts=PTS-STARTPTS")
@@ -1257,9 +2254,9 @@ def burn_manifest(
                 clip_v_labels.append(f"[{lbl}]")
 
                 vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
-                muted = bool(clip.get("isMuted", False))
+                muted = bool(clip.get("muteAudio") if clip.get("muteAudio") is not None else clip.get("isMuted", False))
                 if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
-                    tl_start_ms = max(0, int(clip.get("timelineStartMs") or 0))
+                    tl_start_ms = int(round(tl_start_s * 1000))
                     a_chain = ["asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
                     if tl_start_ms > 0:
                         a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
@@ -1290,7 +2287,7 @@ def burn_manifest(
                 filter_parts.append(f"[{ii}:a]atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[amain]")
                 audio_labels.append("[amain]")
 
-        elif image_paths:
+        elif image_paths and not render_bg_photos_in_overlay:
             per_img = duration_sec / max(1, len(image_paths))
             img_labels = []
             for idx_i, ip in enumerate(image_paths):
@@ -1322,7 +2319,7 @@ def burn_manifest(
         # ------------------------------------------------------------------
         cur_v = "vbase"
         grade_filters = _build_color_grade_filters(color_grade)
-        if grade_filters:
+        if grade_filters and not render_bg_photos_in_overlay:
             filter_parts.append(f"[{cur_v}]{','.join(grade_filters)}[vgraded]")
             cur_v = "vgraded"
 
@@ -1331,16 +2328,18 @@ def burn_manifest(
         # ------------------------------------------------------------------
         pip_items = [
             m for m in (scene_spec.get("overlayMediaItems") or [])
-            if str(m.get("mediaType") or "image").lower() == "video"
+            if isinstance(m, dict)
+            and bool(m.get("isVisible", True))
+            and str(m.get("mediaType") or "image").lower() == "video"
             and asset_paths.get(str(m.get("assetKey") or ""))
             and os.path.exists(asset_paths[str(m.get("assetKey") or "")])
         ]
         for idx_p, pip in enumerate(pip_items):
             p = asset_paths[str(pip["assetKey"])]
-            trim_s = max(0.0, float(pip.get("trimStartMs") or 0) / 1000.0)
-            trim_e = float(pip.get("trimEndMs") or 0) / 1000.0
+            trim_s = max(0.0, _seconds_from_spec(pip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+            trim_e = _seconds_from_spec(pip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
             spd = _clamp(float(pip.get("speed") or 1.0), 0.25, 4.0)
-            loop_p = bool(pip.get("loopVideo", True))
+            loop_p = bool(pip.get("isLooping") if pip.get("isLooping") is not None else pip.get("loopVideo", True))
             start_s = 0.0 if bool(pip.get("isVisibleAlways", True)) else max(0.0, float(pip.get("startSeconds") or 0.0))
             end_s = duration_sec if bool(pip.get("isVisibleAlways", True)) else max(start_s + 0.1, float(pip.get("endSeconds") or duration_sec))
 
@@ -1354,7 +2353,8 @@ def burn_manifest(
             in_args.extend(["-i", p])
             ii = add_input(in_args)
 
-            pip_w = max(24, int(round(float(pip.get("widthFactor") or 0.35) * width / 2.0)) * 2)
+            scale_frac = _clamp(float(pip.get("scale") if pip.get("scale") is not None else (pip.get("widthFactor") or 0.35)), 0.04, 3.0)
+            pip_w = max(24, int(round(scale_frac * width / 2.0)) * 2)
             p_filters: List[str] = ["format=rgba"]
             cl = _clamp(float(pip.get("cropLeft") or 0.0), 0.0, 0.95)
             ct = _clamp(float(pip.get("cropTop") or 0.0), 0.0, 0.95)
@@ -1362,30 +2362,34 @@ def burn_manifest(
             cb = _clamp(float(pip.get("cropBottom") if pip.get("cropBottom") is not None else 1.0), ct + 0.05, 1.0)
             if cl > 0.002 or ct > 0.002 or cr < 0.998 or cb < 0.998:
                 p_filters.append(f"crop=iw*{cr - cl:.5f}:ih*{cb - ct:.5f}:iw*{cl:.5f}:ih*{ct:.5f}")
+            if bool(pip.get("flipHorizontal", False)):
+                p_filters.append("hflip")
+            if bool(pip.get("flipVertical", False)):
+                p_filters.append("vflip")
             if abs(spd - 1.0) > 0.01:
                 p_filters.append(f"setpts=PTS/{spd:.5f}")
             p_filters.append(f"scale={pip_w}:-2")
 
             if bool(pip.get("chromaKeyEnabled", False)):
-                ck_col = _rgb_hex(_argb_to_rgba(pip.get("chromaKeyColor"), (0, 255, 0, 255)))
-                ck_tol = _clamp(float(pip.get("chromaKeyTolerance") or 0.25), 0.05, 0.75)
+                ck_col = _rgb_hex(_argb_to_rgba(pip.get("chromaKeyColorArgb") if pip.get("chromaKeyColorArgb") is not None else pip.get("chromaKeyColor"), (0, 208, 64, 255)))
+                ck_tol = _clamp(float(pip.get("chromaKeyIntensity") if pip.get("chromaKeyIntensity") is not None else (pip.get("chromaKeyTolerance") or 0.35)), 0.05, 0.75)
                 p_filters.append(f"colorkey={ck_col}:{ck_tol:.3f}:0.08")
 
-            op = _clamp(float(pip.get("opacity") or 1.0), 0.0, 1.0)
+            op = _clamp(float(pip.get("opacity") if pip.get("opacity") is not None else 1.0), 0.0, 1.0)
             if op < 0.99:
                 p_filters.append(f"colorchannelmixer=aa={op:.3f}")
 
-            rot = float(pip.get("rotation") or 0.0)
-            if abs(rot) > 0.005:
-                rad = rot if abs(rot) <= 6.3 else math.radians(rot)
+            rot_deg = float(pip.get("rotationDeg") if pip.get("rotationDeg") is not None else (pip.get("rotation") or 0.0))
+            if abs(rot_deg) > 0.1:
+                rad = math.radians(rot_deg)
                 p_filters.append(f"rotate={rad:.5f}:c=none:ow=rotw({rad:.5f}):oh=roth({rad:.5f})")
 
             p_filters.append(f"fps={fps},setpts=PTS+{start_s:.3f}/TB")
             plbl = f"pipv{idx_p}"
             filter_parts.append(f"[{ii}:v]{','.join(p_filters)}[{plbl}]")
 
-            nx = float(pip.get("x") or 0.5)
-            ny = float(pip.get("y") or 0.5)
+            nx = float(pip.get("x") if pip.get("x") is not None else 0.5)
+            ny = float(pip.get("y") if pip.get("y") is not None else 0.5)
             next_v = f"vpip{idx_p}"
             filter_parts.append(
                 f"[{cur_v}][{plbl}]overlay=x={nx:.5f}*W-w/2:y={ny:.5f}*H-h/2"
@@ -1393,7 +2397,6 @@ def burn_manifest(
             )
             cur_v = next_v
 
-            # Optional PIP video audio
             vol = float(pip.get("volume") if pip.get("volume") is not None else 0.0)
             muted = bool(pip.get("isMuted", vol <= 0.001))
             if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
@@ -1419,9 +2422,7 @@ def burn_manifest(
             audio_labels.append("[aprim]")
 
         for idx_ac, aclip in enumerate(audio_mix_spec.get("clips") or []):
-            if not isinstance(aclip, dict):
-                continue
-            if not bool(aclip.get("isVisible", True)):
+            if not isinstance(aclip, dict) or not bool(aclip.get("isVisible", True)):
                 continue
             fx = aclip.get("fx") if isinstance(aclip.get("fx"), dict) else {}
             if bool(fx.get("isMuted", False)):
@@ -1458,7 +2459,7 @@ def burn_manifest(
             audio_labels.append(f"[{albl}]")
 
         # ------------------------------------------------------------------
-        # 5. Optional Piped RGBA Overlay Stream (Sinhala Captions, Shapes, Images, FX)
+        # 5. Piped RGBA Overlay Stream (Sinhala Captions, Shapes, Images, FX)
         # ------------------------------------------------------------------
         overlay_renderer = OverlayFrameRenderer(
             width=width,
@@ -1466,9 +2467,11 @@ def burn_manifest(
             scene_spec=scene_spec,
             asset_paths=asset_paths,
             duration_sec=duration_sec,
+            bg_photo_paths=image_paths,
+            dim_opacity=dim_opacity,
+            render_bg_photos_in_overlay=render_bg_photos_in_overlay,
         )
         use_overlay_pipe = overlay_renderer.has_any_overlay_content()
-        pipe_idx = -1
         if use_overlay_pipe:
             pipe_idx = add_input([
                 "-f", "rawvideo",
@@ -1477,13 +2480,15 @@ def burn_manifest(
                 "-r", str(fps),
                 "-i", "pipe:0",
             ])
-            filter_parts.append(f"[{cur_v}][{pipe_idx}:v]overlay=0:0:shortest=1[vfinal]")
+            if render_bg_photos_in_overlay and grade_filters:
+                filter_parts.append(f"[{cur_v}][{pipe_idx}:v]overlay=0:0:shortest=1,{','.join(grade_filters)}[vfinal]")
+            else:
+                filter_parts.append(f"[{cur_v}][{pipe_idx}:v]overlay=0:0:shortest=1[vfinal]")
             cur_v = "vfinal"
         else:
             filter_parts.append(f"[{cur_v}]null[vfinal]")
             cur_v = "vfinal"
 
-        # Audio mix output label
         has_audio_out = (not is_gif) and len(audio_labels) > 0
         if has_audio_out:
             if len(audio_labels) == 1:
@@ -1499,7 +2504,6 @@ def burn_manifest(
         # ------------------------------------------------------------------
         target_out = output_path
         if is_gif:
-            # Render clean intermediate MP4 first if needed, or direct palettegen/paletteuse
             filter_parts.append(
                 f"[{cur_v}]split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[pal];"
                 f"[s1][pal]paletteuse=dither=bayer:bayer_scale=3[vgif]"
@@ -1509,7 +2513,6 @@ def burn_manifest(
             map_v = f"[{cur_v}]"
 
         filter_graph = ";".join(filter_parts)
-
         cmd = [
             ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
             *ffmpeg_inputs,
@@ -1597,7 +2600,6 @@ def burn_manifest(
                 except Exception:
                     pass
             else:
-                # Poll FFmpeg while running without overlay pipe
                 while proc.poll() is None:
                     check_cancel()
                     elapsed = time.time() - t0
