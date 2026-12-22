@@ -15,6 +15,7 @@ Key properties:
 """
 
 import base64
+import glob
 import io
 import json
 import os
@@ -533,74 +534,461 @@ class CloudDriveQueueWorker:
             self.write_heartbeat(online=False)
 
 
-def start_in_colab(colab_url: str = "") -> None:
-    """One-call entry point designed for Google Colab notebooks."""
-    import google.auth
-    from google.auth.transport.requests import Request
-    from google.colab import auth as colab_auth
+def _write_bytes_inplace(dest_path: str, data: bytes) -> None:
+    """Overwrites an existing file in-place (`r+b` + truncate + fsync) so Google Drive
+    FUSE (`drivefs`) keeps the EXACT same Drive fileId owned by the mobile app."""
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    if os.path.exists(dest_path):
+        with open(dest_path, "r+b") as f:
+            f.seek(0)
+            f.write(data)
+            f.truncate()
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+    else:
+        with open(dest_path, "wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
 
-    print("🔐 Signing in to your Google Account for Google Drive Queue...")
-    colab_auth.authenticate_user()
-    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive"])
 
-    def get_fresh_token() -> str:
-        if not creds.valid or creds.expired:
-            creds.refresh(Request())
-        return creds.token
+def _copy_file_inplace(src_path: str, dest_path: str) -> None:
+    """Copies a rendered MP4/GIF into an existing Drive placeholder file in-place
+    so its Google Drive fileId and webViewLink never change."""
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    mode = "r+b" if os.path.exists(dest_path) else "wb"
+    with open(src_path, "rb") as src, open(dest_path, mode) as dst:
+        dst.seek(0)
+        shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
+        dst.truncate()
+        dst.flush()
+        try:
+            os.fsync(dst.fileno())
+        except OSError:
+            pass
 
-    token = get_fresh_token()
-    drive = DriveRestClient(get_fresh_token)
-    worker = CloudDriveQueueWorker(
-        drive=drive,
-        worker_type="colab",
-        colab_url=colab_url,
-    )
-    worker.write_heartbeat(online=True)
 
-    pairing_code = worker.build_pairing_code(token, expires_in=3300)
+class MountedDriveQueueWorker:
+    """
+    Bulletproof Google Drive Queue worker backed by Colab's native `drive.mount('/content/drive')`
+    (or any locally synced Google Drive folder).
 
-    # Display crisp QR code + copyable pairing text inside Colab output
+    Why this never hits `credential propagation was unsuccessful`:
+      - Uses Colab's built-in Drive mount directly (no GCP ADC popup required!).
+      - Scans all `MyDrive/SinhalaStudio_CloudRender*` folders (handles Drive duplicate names).
+      - Overwrites `worker_heartbeat.json`, `status.json`, and the mobile app's reserved
+        `SinhalaStudio_Exports/<outputFileName>` placeholder IN-PLACE (`r+b`), preserving
+        every Google Drive `fileId` so the mobile app's `drive.file` OAuth scope sees live
+        progress, Drive links, and Gallery downloads seamlessly!
+    """
+
+    def __init__(
+        self,
+        mydrive_dir: str = "/content/drive/MyDrive",
+        worker_type: str = "colab",
+        local_cache_dir: Optional[str] = None,
+    ):
+        self.mydrive_dir = mydrive_dir
+        self.worker_type = worker_type
+        self.local_cache_dir = local_cache_dir or os.path.join(
+            tempfile.gettempdir(), "sinhala_studio_asset_cache"
+        )
+        os.makedirs(self.local_cache_dir, exist_ok=True)
+        self.encoder, self.gpu_label = detect_gpu_and_encoder()
+        self.active_job_id = ""
+        self._stop_event = threading.Event()
+
+        # Ensure at least one base folder exists if the mobile app hasn't connected yet
+        if not self._root_dirs():
+            os.makedirs(os.path.join(self.mydrive_dir, ROOT_FOLDER_NAME, JOBS_FOLDER_NAME), exist_ok=True)
+            os.makedirs(os.path.join(self.mydrive_dir, ROOT_FOLDER_NAME, CACHE_FOLDER_NAME), exist_ok=True)
+        if not self._exports_dirs():
+            os.makedirs(os.path.join(self.mydrive_dir, EXPORTS_FOLDER_NAME), exist_ok=True)
+
+    def _root_dirs(self) -> List[str]:
+        pattern = os.path.join(self.mydrive_dir, f"{ROOT_FOLDER_NAME}*")
+        return sorted(d for d in glob.glob(pattern) if os.path.isdir(d))
+
+    def _exports_dirs(self) -> List[str]:
+        pattern = os.path.join(self.mydrive_dir, f"{EXPORTS_FOLDER_NAME}*")
+        return sorted(d for d in glob.glob(pattern) if os.path.isdir(d))
+
+    def write_heartbeat(self, online: bool = True) -> None:
+        data = {
+            "online": online,
+            "updatedAtMs": int(time.time() * 1000),
+            "gpu": self.gpu_label,
+            "encoder": self.encoder,
+            "workerType": self.worker_type,
+            "version": WORKER_VERSION,
+            "hostname": socket.gethostname(),
+            "activeJobId": self.active_job_id,
+        }
+        payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+        roots = self._root_dirs()
+        if not roots:
+            roots = [os.path.join(self.mydrive_dir, ROOT_FOLDER_NAME)]
+        for rdir in roots:
+            try:
+                existing = sorted(glob.glob(os.path.join(rdir, "worker_heartbeat*.json")))
+                if existing:
+                    for p in existing:
+                        _write_bytes_inplace(p, payload)
+                else:
+                    _write_bytes_inplace(os.path.join(rdir, HEARTBEAT_FILE_NAME), payload)
+            except Exception as e:
+                print(f"[Heartbeat] Warning ({rdir}): {e}")
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self.write_heartbeat(online=True)
+            self._stop_event.wait(20.0)
+
+    def _find_next_queued_job(self) -> Optional[Tuple[str, str, Dict[str, Any], str]]:
+        """Returns (root_dir, job_dir, manifest, status_path) for the oldest queued job."""
+        candidates: List[Tuple[float, str, str, Dict[str, Any], str]] = []
+        for rdir in self._root_dirs():
+            jobs_root = os.path.join(rdir, JOBS_FOLDER_NAME)
+            if not os.path.isdir(jobs_root):
+                continue
+            try:
+                entries = os.listdir(jobs_root)
+            except OSError:
+                continue
+            for name in entries:
+                jdir = os.path.join(jobs_root, name)
+                if not os.path.isdir(jdir):
+                    continue
+                mpath = os.path.join(jdir, "manifest.json")
+                if not os.path.isfile(mpath):
+                    continue
+                spath = os.path.join(jdir, "status.json")
+                cur_status = "queued"
+                if os.path.isfile(spath):
+                    try:
+                        with open(spath, "r", encoding="utf-8") as sf:
+                            sdata = json.load(sf)
+                        cur_status = str(sdata.get("status") or "queued").lower()
+                    except Exception:
+                        cur_status = "queued"
+                if cur_status not in ("queued", "pending"):
+                    continue
+                try:
+                    with open(mpath, "r", encoding="utf-8") as mf:
+                        manifest = json.load(mf)
+                    created = float(manifest.get("createdAtMs") or os.path.getmtime(mpath))
+                    candidates.append((created, rdir, jdir, manifest, spath))
+                except Exception:
+                    continue
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        _, rdir, jdir, manifest, spath = candidates[0]
+        return rdir, jdir, manifest, spath
+
+    def _resolve_export_dest_path(self, output_file_name: str) -> str:
+        """Finds the mobile app's pre-created placeholder file inside `SinhalaStudio_Exports*`
+        so we overwrite that exact Drive fileId in-place."""
+        exp_dirs = self._exports_dirs()
+        for ed in exp_dirs:
+            cand = os.path.join(ed, output_file_name)
+            if os.path.exists(cand):
+                return cand
+        target_dir = exp_dirs[0] if exp_dirs else os.path.join(self.mydrive_dir, EXPORTS_FOLDER_NAME)
+        os.makedirs(target_dir, exist_ok=True)
+        return os.path.join(target_dir, output_file_name)
+
+    def _find_cached_asset(self, root_dir: str, cache_name: str) -> Optional[str]:
+        # Search matching job's root cache first, then any duplicate root cache
+        search_roots = [root_dir] + [r for r in self._root_dirs() if r != root_dir]
+        for rdir in search_roots:
+            cand = os.path.join(rdir, CACHE_FOLDER_NAME, cache_name)
+            if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                return cand
+        return None
+
+    def _process_job(self, root_dir: str, job_dir: str, manifest: Dict[str, Any], status_path: str) -> None:
+        job_id = str(manifest.get("jobId") or os.path.basename(job_dir))
+        targets = manifest.get("driveTargets") or {}
+        output_file_id = str(targets.get("outputDriveFileId") or "")
+        output_file_name = str(targets.get("outputFileName") or f"{job_id}.mp4")
+        output_web_link = str(targets.get("outputWebViewLink") or (
+            f"https://drive.google.com/file/d/{output_file_id}/view" if output_file_id else ""
+        ))
+        fmt = str(manifest.get("format") or "mp4").lower()
+
+        self.active_job_id = job_id
+        print(f"\n🎬 Picked up cloud burn job: {job_id} ({output_file_name})")
+
+        last_status_push = [0.0]
+
+        def update_status(
+            state: str,
+            progress: float,
+            message: str,
+            error: str = "",
+            size_bytes: int = 0,
+            force: bool = False,
+        ) -> None:
+            now = time.time()
+            if not force and (now - last_status_push[0]) < 2.2:
+                return
+            last_status_push[0] = now
+            body = {
+                "jobId": job_id,
+                "status": state,
+                "progress": round(max(0.0, min(1.0, progress)), 4),
+                "message": message,
+                "outputFileName": output_file_name,
+                "outputDriveFileId": output_file_id,
+                "outputWebViewLink": output_web_link,
+                "outputSizeBytes": size_bytes,
+                "error": error,
+                "gpu": self.gpu_label,
+                "updatedAtMs": int(now * 1000),
+            }
+            try:
+                _write_bytes_inplace(
+                    status_path,
+                    json.dumps(body, indent=2, ensure_ascii=False).encode("utf-8"),
+                )
+            except Exception as e:
+                print(f"  [status write note] {e}")
+
+        last_cancel_check = [0.0]
+        cancelled_flag = [False]
+
+        def check_cancelled() -> bool:
+            if cancelled_flag[0]:
+                return True
+            now = time.time()
+            if (now - last_cancel_check[0]) >= 4.0:
+                last_cancel_check[0] = now
+                try:
+                    if os.path.isfile(status_path):
+                        with open(status_path, "r", encoding="utf-8") as f:
+                            cur = json.load(f)
+                        if str(cur.get("status") or "").lower() == "cancelled":
+                            cancelled_flag[0] = True
+                except Exception:
+                    pass
+            return cancelled_flag[0]
+
+        work_out_dir = tempfile.mkdtemp(prefix=f"ss_out_{job_id}_")
+        try:
+            update_status("running", 0.04, f"Copying project assets to {self.gpu_label} SSD...", force=True)
+            assets_spec = manifest.get("assets") or {}
+            local_assets: Dict[str, str] = {}
+            total_assets = max(1, len(assets_spec))
+
+            for idx, (akey, info) in enumerate(assets_spec.items()):
+                if check_cancelled():
+                    raise RuntimeError("Job cancelled by user.")
+                cache_name = str(info.get("cacheFileName") or f"{akey}.bin")
+                local_path = os.path.join(self.local_cache_dir, cache_name)
+                if not os.path.exists(local_path) or os.path.getsize(local_path) == 0:
+                    drive_src = self._find_cached_asset(root_dir, cache_name)
+                    # Wait briefly if Google Drive FUSE is still materializing freshly uploaded file
+                    if not drive_src:
+                        for _ in range(5):
+                            time.sleep(1.5)
+                            drive_src = self._find_cached_asset(root_dir, cache_name)
+                            if drive_src:
+                                break
+                    if drive_src:
+                        orig = str(info.get("originalName") or cache_name)
+                        print(f"  ↓ Caching asset {idx + 1}/{total_assets}: {orig}")
+                        update_status(
+                            "running",
+                            0.05 + (idx / total_assets) * 0.12,
+                            f"Loading asset {idx + 1}/{total_assets} ({orig})...",
+                            force=True,
+                        )
+                        shutil.copy2(drive_src, local_path)
+                if os.path.exists(local_path):
+                    local_assets[akey] = local_path
+
+            local_out = os.path.join(work_out_dir, output_file_name)
+            result = burn_manifest(
+                manifest=manifest,
+                asset_paths=local_assets,
+                output_path=local_out,
+                on_progress=lambda p, msg: update_status("running", 0.18 + p * 0.72, msg),
+                is_cancelled=check_cancelled,
+            )
+
+            size_mb = result["sizeBytes"] / (1024 * 1024)
+            dest_drive_path = self._resolve_export_dest_path(output_file_name)
+            print(f"  ↑ Saving {output_file_name} ({size_mb:.1f} MB) in-place to {dest_drive_path}...")
+            update_status(
+                "running",
+                0.92,
+                f"Saving final {fmt.upper()} ({size_mb:.1f} MB) to Google Drive...",
+                force=True,
+            )
+            _copy_file_inplace(local_out, dest_drive_path)
+
+            update_status(
+                "completed",
+                1.0,
+                f"Saved in Google Drive! ({size_mb:.1f} MB • {result['elapsedSec']}s on {self.gpu_label})",
+                size_bytes=result["sizeBytes"],
+                force=True,
+            )
+            print(f"✅ Completed {job_id}! Saved at: My Drive / {EXPORTS_FOLDER_NAME} / {output_file_name}")
+        except Exception as e:
+            err_msg = str(e)
+            if "cancelled" in err_msg.lower():
+                print(f"⏹ Job {job_id} cancelled by user.")
+                update_status("cancelled", 0.0, "Cancelled by user.", force=True)
+            else:
+                print(f"❌ Job {job_id} failed: {err_msg}")
+                update_status("failed", 0.0, f"Cloud burn failed: {err_msg[:180]}", error=err_msg, force=True)
+        finally:
+            self.active_job_id = ""
+            shutil.rmtree(work_out_dir, ignore_errors=True)
+
+    def run_forever(self, poll_interval_sec: float = 3.0) -> None:
+        self.write_heartbeat(online=True)
+        hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        hb_thread.start()
+        print("\n🚀 Sinhala Studio Cloud GPU Burner READY (Google Drive Mount Mode)!")
+        print(f"   Engine  : {self.gpu_label}")
+        print(f"   Exports : My Drive / {EXPORTS_FOLDER_NAME}/")
+        print(f"   Queue   : Watching My Drive / {ROOT_FOLDER_NAME}/{JOBS_FOLDER_NAME}/ every {poll_interval_sec}s...\n")
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    found = self._find_next_queued_job()
+                    if found:
+                        rdir, jdir, manifest, spath = found
+                        self._process_job(rdir, jdir, manifest, spath)
+                        continue
+                except Exception as e:
+                    print(f"[Queue Poll] Retrying after error: {e}")
+                time.sleep(poll_interval_sec)
+        except KeyboardInterrupt:
+            print("\nStopping Sinhala Studio Cloud Burner...")
+        finally:
+            self._stop_event.set()
+            self.write_heartbeat(online=False)
+
+
+def _display_colab_ready_banner(gpu_label: str, mode_note: str, pairing_code: str = "", email: str = "") -> None:
     try:
-        import qrcode
         from IPython.display import HTML, display
 
-        qr = qrcode.QRCode(box_size=6, border=2)
-        qr.add_data(pairing_code)
-        qr.make(fit=True)
-        img = qr.make_image(fill_color="black", back_color="white")
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+        qr_block = ""
+        if pairing_code:
+            try:
+                import qrcode
 
+                qr = qrcode.QRCode(box_size=6, border=2)
+                qr.add_data(pairing_code)
+                qr.make(fit=True)
+                img = qr.make_image(fill_color="black", back_color="white")
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+                qr_block = f"""
+                <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-top:12px;">
+                  <img src="data:image/png;base64,{b64_png}" style="width:175px;height:175px;border-radius:10px;background:#fff;padding:6px;"/>
+                  <div style="flex:1;min-width:200px;font-size:12px;color:#cbd5e1;">
+                    <b>Optional QR Pair:</b> Scan this code or copy below if you prefer not to use 1-Tap Google Sign-In.<br/>
+                    <textarea readonly onclick="this.select()" style="margin-top:6px;width:100%;height:54px;background:#020617;color:#38bdf8;
+                      border:1px solid #334155;border-radius:8px;padding:6px;font-size:10.5px;font-family:monospace;">{pairing_code}</textarea>
+                  </div>
+                </div>
+                """
+            except Exception:
+                pass
+
+        acct_html = f" &nbsp;|&nbsp; <b>Account:</b> {email}" if email else ""
         html = f"""
         <div style="background:#0f172a;color:#f8fafc;padding:18px;border-radius:16px;
-                    border:2px solid #10b981;max-width:560px;font-family:sans-serif;">
+                    border:2px solid #10b981;max-width:580px;font-family:sans-serif;">
           <h3 style="margin:0 0 8px 0;color:#fbe35f;">🚀 Sinhala Studio Cloud GPU Burner Ready!</h3>
-          <div style="font-size:13px;color:#cbd5e1;margin-bottom:12px;">
-            <b>Engine:</b> {worker.gpu_label} &nbsp;|&nbsp; <b>Account:</b> {worker.email}<br/>
+          <div style="font-size:13px;color:#cbd5e1;margin-bottom:10px;">
+            <b>Engine:</b> {gpu_label}{acct_html}<br/>
+            <b>Mode:</b> {mode_note}<br/>
             <b>Saved Videos Folder:</b> My Drive / {EXPORTS_FOLDER_NAME}/
           </div>
-          <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">
-            <img src="data:image/png;base64,{b64_png}" style="width:190px;height:190px;border-radius:10px;background:#fff;padding:6px;"/>
-            <div style="flex:1;min-width:220px;font-size:12.5px;line-height:1.5;color:#e2e8f0;">
-              <b>Step 1:</b> Open <b>Sinhala Studio</b> on your phone.<br/>
-              <b>Step 2:</b> Tap <b>Export → Cloud GPU → Scan Colab QR</b> (or paste the code below if using Chrome on the same phone).<br/>
-              <b>Step 3:</b> Burn as many videos as you want during this session — choose <b>Save to Google Drive</b> or <b>Save to Gallery</b>!
-            </div>
+          <div style="background:#052e16;border:1px solid #10b981;border-radius:10px;padding:10px 12px;font-size:12.5px;line-height:1.5;color:#d1fae5;">
+            ✅ <b>Already Connected!</b> Open <b>Sinhala Studio</b> on your phone → sign in with the <b>same Google Account</b> (1-Tap <b>Sign in with Google</b>) → tap <b>Export → ☁️ Cloud GPU (Free)</b> → choose <b>Google Drive</b> or <b>Gallery</b> and tap <b>Burn</b>!
           </div>
-          <div style="margin-top:12px;">
-            <div style="font-size:11px;color:#94a3b8;margin-bottom:4px;">Or copy this pairing code (for same-phone Chrome):</div>
-            <textarea readonly onclick="this.select()" style="width:100%;height:58px;background:#020617;color:#38bdf8;
-                      border:1px solid #334155;border-radius:8px;padding:6px;font-size:11px;font-family:monospace;">{pairing_code}</textarea>
-          </div>
+          {qr_block}
         </div>
         """
         display(HTML(html))
     except Exception:
-        print("\n=== PAIR IN SINHALA STUDIO MOBILE APP ===")
-        print(pairing_code)
-        print("=========================================\n")
+        print(f"\n✅ Sinhala Studio Cloud GPU Burner Ready! Engine: {gpu_label} ({mode_note})")
+        if pairing_code:
+            print(f"Pairing code: {pairing_code}")
 
+
+def start_in_colab(colab_url: str = "", enable_qr_pairing: bool = False) -> None:
+    """
+    One-call entry point for Google Colab notebooks.
+    Defaults to `drive.mount('/content/drive')` so it NEVER hits Colab's
+    `MessageError: Error: credential propagation was unsuccessful` error!
+    If `enable_qr_pairing=True`, attempts Drive REST API auth for QR code generation
+    and gracefully falls back to `drive.mount('/content/drive')` if blocked by browser cookies.
+    """
+    if enable_qr_pairing:
+        try:
+            import google.auth
+            from google.auth.transport.requests import Request
+            from google.colab import auth as colab_auth
+
+            print("🔐 Authenticating for QR Pairing mode...")
+            colab_auth.authenticate_user()
+            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive"])
+
+            def get_fresh_token() -> str:
+                if not creds.valid or creds.expired:
+                    creds.refresh(Request())
+                return creds.token
+
+            token = get_fresh_token()
+            drive_client = DriveRestClient(get_fresh_token)
+            worker = CloudDriveQueueWorker(
+                drive=drive_client,
+                worker_type="colab",
+                colab_url=colab_url,
+            )
+            worker.write_heartbeat(online=True)
+            pairing_code = worker.build_pairing_code(token, expires_in=3300)
+            _display_colab_ready_banner(
+                gpu_label=worker.gpu_label,
+                mode_note="Drive API + QR Pairing",
+                pairing_code=pairing_code,
+                email=worker.email,
+            )
+            worker.run_forever()
+            return
+        except Exception as e:
+            print(f"⚠️ Colab popup auth unavailable ({e}). Switching automatically to reliable Google Drive Mount mode...")
+
+    from google.colab import drive as colab_drive
+
+    print("📂 Mounting your Google Drive (approve access in the prompt if shown)...")
+    colab_drive.mount("/content/drive", force_remount=False)
+    mydrive = "/content/drive/MyDrive"
+    if not os.path.isdir(mydrive):
+        raise RuntimeError("Google Drive mount folder /content/drive/MyDrive was not found.")
+
+    worker = MountedDriveQueueWorker(mydrive_dir=mydrive, worker_type="colab")
+    worker.write_heartbeat(online=True)
+    _display_colab_ready_banner(
+        gpu_label=worker.gpu_label,
+        mode_note="Google Drive Mount (Direct — Works with 1-Tap Google Sign-In on Phone!)",
+    )
     worker.run_forever()
 
 
