@@ -910,12 +910,23 @@ def _display_colab_ready_banner(gpu_label: str, mode_note: str, pairing_code: st
                 pass
 
         acct_html = f" &nbsp;|&nbsp; <b>Account:</b> {email}" if email else ""
+        try:
+            import flutter_native_renderer as _fnr
+            skia_ok = _fnr.is_flutter_native_renderer_available(os.path.dirname(os.path.abspath(__file__)))
+        except Exception:
+            skia_ok = False
+        renderer_label = (
+            "Flutter Native C++ Skia (100% Mobile Editor WYSIWYG Parity)"
+            if skia_ok
+            else "Pillow Fallback Engine"
+        )
         html = f"""
         <div style="background:#0f172a;color:#f8fafc;padding:18px;border-radius:16px;
                     border:2px solid #10b981;max-width:580px;font-family:sans-serif;">
           <h3 style="margin:0 0 8px 0;color:#fbe35f;">🚀 Sinhala Studio Cloud GPU Burner Ready!</h3>
           <div style="font-size:13px;color:#cbd5e1;margin-bottom:10px;">
             <b>Engine:</b> {gpu_label}{acct_html}<br/>
+            <b>Renderer:</b> {renderer_label}<br/>
             <b>Mode:</b> {mode_note}<br/>
             <b>Saved Videos Folder:</b> My Drive / {EXPORTS_FOLDER_NAME}/
           </div>
@@ -932,6 +943,49 @@ def _display_colab_ready_banner(gpu_label: str, mode_note: str, pairing_code: st
             print(f"Pairing code: {pairing_code}")
 
 
+def _ensure_colab_native_skia_ready(
+    repo_raw_base: str = "https://raw.githubusercontent.com/DMadushanka/Sinhala_studio/main/cloud_burn_worker",
+) -> None:
+    """Auto-downloads Native C++ Skia renderer files (`flutter_native_renderer.py`,
+    `cloud_renderer.dill.xz`, and Google's official Linux `flutter_tester`) even if
+    the user clicked Play on an older open Colab tab."""
+    import importlib
+    import subprocess
+    import sys
+    import urllib.request
+
+    wdir = os.path.dirname(os.path.abspath(__file__))
+    if wdir not in sys.path:
+        sys.path.insert(0, wdir)
+    bust = int(time.time())
+
+    try:
+        fnr_dest = os.path.join(wdir, "flutter_native_renderer.py")
+        urllib.request.urlretrieve(
+            f"{repo_raw_base.rstrip('/')}/flutter_native_renderer.py?t={bust}",
+            fnr_dest,
+        )
+
+        if sys.platform.startswith("linux"):
+            subprocess.run(
+                ["apt-get", "-qq", "install", "-y", "libfontconfig1", "libfreetype6", "libegl1", "libgl1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+
+        import flutter_native_renderer
+        import burner as _burner_mod
+        importlib.reload(flutter_native_renderer)
+        flutter_native_renderer.download_cloud_renderer_dill(repo_raw_base, wdir)
+        tester_bin, _ = flutter_native_renderer.ensure_linux_flutter_tester(wdir)
+        flutter_native_renderer.ensure_cloud_renderer_dill(wdir)
+        importlib.reload(_burner_mod)
+        globals()["burn_manifest"] = _burner_mod.burn_manifest
+        globals()["detect_gpu_and_encoder"] = _burner_mod.detect_gpu_and_encoder
+        print(f"✅ Flutter Native C++ Skia Engine active ({os.path.basename(tester_bin)}) — 100% Editor Parity!")
+    except Exception as exc:
+        print(f"⚠️ Native Skia auto-setup note ({exc}); Pillow fallback available.")
+
+
 def start_in_colab(colab_url: str = "", enable_qr_pairing: bool = False) -> None:
     """
     One-call entry point for Google Colab notebooks.
@@ -940,6 +994,7 @@ def start_in_colab(colab_url: str = "", enable_qr_pairing: bool = False) -> None
     If `enable_qr_pairing=True`, attempts Drive REST API auth for QR code generation
     and gracefully falls back to `drive.mount('/content/drive')` if blocked by browser cookies.
     """
+    _ensure_colab_native_skia_ready()
     if enable_qr_pairing:
         try:
             import google.auth

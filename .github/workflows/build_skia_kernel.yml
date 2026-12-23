@@ -1,0 +1,130 @@
+name: Build Native Flutter Skia Cloud Kernel
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'cloud_burn_worker/skia_renderer_src.tar.xz'
+      - '.github/workflows/build_skia_kernel.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-skia-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install Linux Skia runtime libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y xz-utils libfontconfig1 libfreetype6 libegl1 libgl1
+
+      - name: Extract minimal renderer source & resolve packages
+        run: |
+          mkdir -p /tmp/skia_build
+          tar -xJf cloud_burn_worker/skia_renderer_src.tar.xz -C /tmp/skia_build
+          cd /tmp/skia_build
+          flutter precache --linux --no-android --no-ios --no-web --no-macos --no-windows
+          flutter pub get
+
+      - name: Compile cloud_renderer.dill & smoke-test on Linux flutter_tester
+        run: |
+          FLUTTER_ROOT="$(dirname "$(dirname "$(readlink -f "$(which flutter)")")")"
+          DART_RT="$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dartaotruntime"
+          FE_SNAP="$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64/frontend_server_aot.dart.snapshot"
+          SDK_ROOT="$FLUTTER_ROOT/bin/cache/artifacts/engine/common/flutter_patched_sdk"
+          TESTER="$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64/flutter_tester"
+          ICUDTL="$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64/icudtl.dat"
+
+          ENGINE_REV="$(python3 - <<PY
+          import json, os
+          p = os.path.join("$FLUTTER_ROOT", "bin", "cache", "flutter.version.json")
+          if os.path.isfile(p):
+              d = json.load(open(p))
+              print(d.get("engineRevision") or d.get("engineContentHash") or "")
+          else:
+              ep = os.path.join("$FLUTTER_ROOT", "bin", "internal", "engine.version")
+              print(open(ep).read().strip() if os.path.isfile(ep) else "")
+          PY
+          )"
+          CONTENT_HASH="$(python3 - <<PY
+          import json, os
+          p = os.path.join("$FLUTTER_ROOT", "bin", "cache", "flutter.version.json")
+          if os.path.isfile(p):
+              d = json.load(open(p))
+              print(d.get("engineContentHash") or d.get("engineRevision") or "")
+          PY
+          )"
+          echo "FLUTTER_ROOT=$FLUTTER_ROOT ENGINE_REV=$ENGINE_REV CONTENT_HASH=$CONTENT_HASH"
+
+          cd /tmp/skia_build
+          "$DART_RT" "$FE_SNAP" \
+            --sdk-root "$SDK_ROOT" \
+            --target=flutter \
+            --no-print-incremental-dependencies \
+            --packages /tmp/skia_build/.dart_tool/package_config.json \
+            --output-dill /tmp/cloud_renderer.dill \
+            /tmp/skia_build/lib/cloud_native_renderer_main.dart
+
+          ls -lh /tmp/cloud_renderer.dill
+
+          # Smoke-test Linux flutter_tester right here on Ubuntu!
+          set +e
+          OUT="$(LD_LIBRARY_PATH="$(dirname "$TESTER")" "$TESTER" \
+            --non-interactive --disable-vm-service --disable-dart-asserts \
+            --enable-software-rendering --icu-data-file-path="$ICUDTL" \
+            /tmp/cloud_renderer.dill 2>&1)"
+          set -e
+          echo "SMOKE TEST OUTPUT: $OUT"
+          echo "$OUT" | grep -q "Missing SINHALA_MANIFEST_PATH"
+
+          # Resolve working Google CDN artifacts.zip URL
+          ARTIFACTS_URL="https://storage.googleapis.com/flutter_infra_release/flutter/${ENGINE_REV}/linux-x64/artifacts.zip"
+          if ! curl -sfI "$ARTIFACTS_URL" >/dev/null 2>&1 && [ -n "$CONTENT_HASH" ]; then
+            ENGINE_REV="$CONTENT_HASH"
+            ARTIFACTS_URL="https://storage.googleapis.com/flutter_infra_release/flutter/${ENGINE_REV}/linux-x64/artifacts.zip"
+          fi
+          curl -sfI "$ARTIFACTS_URL" | head -n 5
+
+          # Compress to cloud_renderer.dill.xz & write skia_kernel_meta.json
+          xz -6 -T0 -c /tmp/cloud_renderer.dill > /tmp/cloud_renderer.dill.xz
+          SHA256="$(sha256sum /tmp/cloud_renderer.dill.xz | awk '{print $1}')"
+          SIZE="$(stat -c%s /tmp/cloud_renderer.dill.xz)"
+          FLUTTER_VER="$(flutter --version --machine | python3 -c 'import json,sys; print(json.load(sys.stdin).get("frameworkVersion",""))')"
+
+          python3 - <<PY
+          import json
+          meta = {
+              "engineRev": "${ENGINE_REV}",
+              "flutterVersion": "${FLUTTER_VER}",
+              "artifactsUrl": "${ARTIFACTS_URL}",
+              "kernelUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/skia-kernel/cloud_renderer.dill.xz",
+              "sha256": "${SHA256}",
+              "size": int("${SIZE}"),
+          }
+          with open("/tmp/skia_kernel_meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          print(json.dumps(meta, indent=2))
+          PY
+
+      - name: Publish cloud_renderer.dill.xz & skia_kernel_meta.json to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view skia-kernel >/dev/null 2>&1; then
+            gh release upload skia-kernel /tmp/cloud_renderer.dill.xz /tmp/skia_kernel_meta.json --clobber
+          else
+            gh release create skia-kernel /tmp/cloud_renderer.dill.xz /tmp/skia_kernel_meta.json \
+              --title "Sinhala Studio Native Skia Cloud Kernel" \
+              --notes "Auto-built platform-independent Native Flutter C++ Skia kernel for Google Colab 100% WYSIWYG parity."
+          fi

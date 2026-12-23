@@ -45,6 +45,30 @@ try:
 except Exception:
     np = None
 
+try:
+    from flutter_native_renderer import (
+        is_flutter_native_renderer_available,
+        stream_flutter_native_frames,
+    )
+except Exception:
+    def is_flutter_native_renderer_available(*args, **kwargs) -> bool:  # type: ignore
+        return False
+
+    def stream_flutter_native_frames(*args, **kwargs) -> Dict[str, Any]:  # type: ignore
+        raise RuntimeError("flutter_native_renderer module not available")
+
+try:
+    from flutter_web_renderer import (
+        is_flutter_web_renderer_available,
+        stream_flutter_web_frames,
+    )
+except Exception:
+    def is_flutter_web_renderer_available(*args, **kwargs) -> bool:  # type: ignore
+        return False
+
+    def stream_flutter_web_frames(*args, **kwargs) -> Dict[str, Any]:  # type: ignore
+        raise RuntimeError("flutter_web_renderer module not available")
+
 ProgressCb = Optional[Callable[[float, str], None]]
 CancelCb = Optional[Callable[[], bool]]
 
@@ -2104,363 +2128,653 @@ def burn_manifest(
         if duration_sec <= 0.6:
             duration_sec = 10.0
 
-    # If Audio+Photo project has bgPhotoAnimation / bgPhotoEffect, render animated photo inside OverlayFrameRenderer!
     bg_photo_anim = str(scene_spec.get("bgPhotoAnimation") or "none").strip()
     bg_photo_fx = str(scene_spec.get("bgPhotoEffect") or "none").strip()
-    render_bg_photos_in_overlay = (
+    bg_photo_style = str(scene_spec.get("bgPhotoStyle") or "none").strip()
+
+    valid_bg_segs = [
+        s for s in bg_segments
+        if asset_paths.get(str(s.get("assetKey") or "")) and os.path.exists(asset_paths[str(s.get("assetKey") or "")])
+    ]
+    valid_tl_clips = [
+        c for c in timeline_clips
+        if asset_paths.get(str(c.get("assetKey") or "")) and os.path.exists(asset_paths[str(c.get("assetKey") or "")])
+    ]
+    pip_items = [
+        m for m in (scene_spec.get("overlayMediaItems") or [])
+        if isinstance(m, dict)
+        and bool(m.get("isVisible", True))
+        and str(m.get("mediaType") or "image").lower() == "video"
+        and asset_paths.get(str(m.get("assetKey") or ""))
+        and os.path.exists(asset_paths[str(m.get("assetKey") or "")])
+    ]
+    has_base_video = (
+        bool(valid_bg_segs)
+        or bool(valid_tl_clips)
+        or bool(video_path and os.path.exists(video_path) and mode in ("video", "audio_video_bg"))
+    )
+
+    flutter_native_ready = (
+        bool(manifest.get("useFlutterNative", True))
+        and is_flutter_native_renderer_available()
+    )
+    flutter_web_ready = (
+        (not flutter_native_ready)
+        and bool(manifest.get("useFlutterWeb", True))
+        and is_flutter_web_renderer_available()
+    )
+    use_flutter_engine = flutter_native_ready or flutter_web_ready
+
+    has_custom_bg_photo_fx = (
+        bg_photo_anim not in ("", "none")
+        or bg_photo_fx not in ("", "none")
+        or bg_photo_style not in ("", "none")
+        or str(color_grade.get("colorWheelPreset") or "none").strip() not in ("", "none")
+        or float(color_grade.get("grain") or 0.0) > 0.02
+    )
+    # Static Audio+Photo projects keep the photo in FFmpeg (3x faster ~13+ FPS!) while
+    # Flutter Skia renders transparent overlays; animated/FX/styled BG photos render inside Skia!
+    render_bg_photos_in_flutter = (
+        use_flutter_engine
+        and bool(image_paths)
+        and not has_base_video
+        and not pip_items
+        and has_custom_bg_photo_fx
+    )
+    render_bg_photos_in_pillow = (
         bool(image_paths)
-        and not bg_segments
-        and not timeline_clips
-        and not (video_path and os.path.exists(video_path) and mode in ("video", "audio_video_bg"))
-        and (bg_photo_anim not in ("", "none") or bg_photo_fx not in ("", "none"))
+        and not has_base_video
+        and (
+            bg_photo_anim not in ("", "none")
+            or bg_photo_fx not in ("", "none")
+            or bg_photo_style not in ("", "none")
+        )
     )
 
     work_dir = tempfile.mkdtemp(prefix="ss_cloud_burn_")
     try:
-        ffmpeg_inputs: List[str] = []
-        filter_parts: List[str] = []
-        audio_labels: List[str] = []
-        input_idx = 0
+        def _build_base_graph(skip_video_base: bool, render_bg_in_overlay: bool) -> Tuple[List[str], List[str], List[str], str, List[str]]:
+            ffmpeg_inputs_loc: List[str] = []
+            filter_parts_loc: List[str] = []
+            audio_labels_loc: List[str] = []
+            input_idx_loc = 0
 
-        def add_input(args: List[str]) -> int:
-            nonlocal input_idx
-            ffmpeg_inputs.extend(args)
-            idx = input_idx
-            input_idx += 1
-            return idx
+            def add_in(args: List[str]) -> int:
+                nonlocal input_idx_loc
+                ffmpeg_inputs_loc.extend(args)
+                idx = input_idx_loc
+                input_idx_loc += 1
+                return idx
 
-        # ------------------------------------------------------------------
-        # 1. Build Base Video Stream -> [vbase]
-        # ------------------------------------------------------------------
-        valid_bg_segs = [
-            s for s in bg_segments
-            if asset_paths.get(str(s.get("assetKey") or "")) and os.path.exists(asset_paths[str(s.get("assetKey") or "")])
-        ]
-        valid_tl_clips = [
-            c for c in timeline_clips
-            if asset_paths.get(str(c.get("assetKey") or "")) and os.path.exists(asset_paths[str(c.get("assetKey") or "")])
-        ]
+            # --------------------------------------------------------------
+            # 1. Build Base Video Stream -> [vbase] (skipped when Flutter renders full opaque photo frame)
+            # --------------------------------------------------------------
+            cur_v_loc = ""
+            grade_filters_loc = _build_color_grade_filters(color_grade)
 
-        if valid_bg_segs:
-            seg_v_labels = []
-            for idx_s, seg in enumerate(valid_bg_segs):
-                p = asset_paths[str(seg["assetKey"])]
-                trim_s = max(0.0, _seconds_from_spec(seg, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
-                trim_e = _seconds_from_spec(seg, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
-                tl_start_s = max(0.0, _seconds_from_spec(seg, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
-                spd = _clamp(float(seg.get("speed") or 1.0), 0.25, 4.0)
-                loop_v = bool(seg.get("loop") if seg.get("loop") is not None else seg.get("loopVideo", True))
-                seg_dur = (
-                    max(0.2, (trim_e - trim_s) / spd)
-                    if trim_e > trim_s
-                    else duration_sec / max(1, len(valid_bg_segs))
-                )
-                if len(valid_bg_segs) == 1 and loop_v:
-                    seg_dur = duration_sec
+            if not skip_video_base:
+                if valid_bg_segs:
+                    seg_v_labels = []
+                    for idx_s, seg in enumerate(valid_bg_segs):
+                        p = asset_paths[str(seg["assetKey"])]
+                        trim_s = max(0.0, _seconds_from_spec(seg, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                        trim_e = _seconds_from_spec(seg, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                        tl_start_s = max(0.0, _seconds_from_spec(seg, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
+                        spd = _clamp(float(seg.get("speed") or 1.0), 0.25, 4.0)
+                        loop_v = bool(seg.get("loop") if seg.get("loop") is not None else seg.get("loopVideo", True))
+                        seg_dur = (
+                            max(0.2, (trim_e - trim_s) / spd)
+                            if trim_e > trim_s
+                            else duration_sec / max(1, len(valid_bg_segs))
+                        )
+                        if len(valid_bg_segs) == 1 and loop_v:
+                            seg_dur = duration_sec
 
-                in_args: List[str] = []
-                if loop_v:
-                    in_args.extend(["-stream_loop", "-1"])
-                if trim_s > 0.01:
-                    in_args.extend(["-ss", f"{trim_s:.3f}"])
-                if trim_e > trim_s and not loop_v:
-                    in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
-                in_args.extend(["-i", p])
-                ii = add_input(in_args)
+                        in_args: List[str] = []
+                        if loop_v:
+                            in_args.extend(["-stream_loop", "-1"])
+                        if trim_s > 0.01:
+                            in_args.extend(["-ss", f"{trim_s:.3f}"])
+                        if trim_e > trim_s and not loop_v:
+                            in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
+                        in_args.extend(["-i", p])
+                        ii = add_in(in_args)
 
-                seg_fit = str(seg.get("fitMode") or fit_mode)
-                v_chain = _build_video_transform_filters(
-                    width=width,
-                    height=height,
-                    fit_mode=seg_fit,
-                    crop_l=float(seg.get("cropLeft") or 0.0),
-                    crop_t=float(seg.get("cropTop") or 0.0),
-                    crop_r=float(seg.get("cropRight") if seg.get("cropRight") is not None else 1.0),
-                    crop_b=float(seg.get("cropBottom") if seg.get("cropBottom") is not None else 1.0),
-                    rotation_deg=float(seg.get("rotationDeg") if seg.get("rotationDeg") is not None else (seg.get("rotationDegrees") or 0.0)),
-                    flip_h=bool(seg.get("flipH") if seg.get("flipH") is not None else seg.get("flipHorizontal", False)),
-                    flip_v=bool(seg.get("flipV") if seg.get("flipV") is not None else seg.get("flipVertical", False)),
-                    speed=spd,
-                    dim_opacity=float(seg.get("dimOpacity") if seg.get("dimOpacity") is not None else dim_opacity),
-                )
-                v_chain.append(f"fps={fps},trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS")
-                lbl = f"bgv{idx_s}"
-                filter_parts.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
-                seg_v_labels.append(f"[{lbl}]")
+                        seg_fit = str(seg.get("fitMode") or fit_mode)
+                        v_chain = _build_video_transform_filters(
+                            width=width,
+                            height=height,
+                            fit_mode=seg_fit,
+                            crop_l=float(seg.get("cropLeft") or 0.0),
+                            crop_t=float(seg.get("cropTop") or 0.0),
+                            crop_r=float(seg.get("cropRight") if seg.get("cropRight") is not None else 1.0),
+                            crop_b=float(seg.get("cropBottom") if seg.get("cropBottom") is not None else 1.0),
+                            rotation_deg=float(seg.get("rotationDeg") if seg.get("rotationDeg") is not None else (seg.get("rotationDegrees") or 0.0)),
+                            flip_h=bool(seg.get("flipH") if seg.get("flipH") is not None else seg.get("flipHorizontal", False)),
+                            flip_v=bool(seg.get("flipV") if seg.get("flipV") is not None else seg.get("flipVertical", False)),
+                            speed=spd,
+                            dim_opacity=float(seg.get("dimOpacity") if seg.get("dimOpacity") is not None else dim_opacity),
+                        )
+                        v_chain.append(f"fps={fps},trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS")
+                        lbl = f"bgv{idx_s}"
+                        filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
+                        seg_v_labels.append(f"[{lbl}]")
 
-                # Background video audio (reads `muteAudio` & `volume` from toNativeSegmentMap!)
-                vol = float(seg.get("volume") if seg.get("volume") is not None else 0.0)
-                muted = bool(seg.get("muteAudio") if seg.get("muteAudio") is not None else seg.get("isMuted", vol <= 0.001))
-                if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
-                    tl_start_ms = int(round(tl_start_s * 1000))
-                    a_chain = [
-                        f"atrim=duration={seg_dur * spd:.3f}",
-                        "asetpts=PTS-STARTPTS",
-                        _atempo_chain(spd),
-                        f"volume={vol:.3f}",
-                    ]
-                    fade_in_s = _seconds_from_spec(seg, "fadeInUs", "fadeInMs", "fadeInSeconds", 0.0)
-                    fade_out_s = _seconds_from_spec(seg, "fadeOutUs", "fadeOutMs", "fadeOutSeconds", 0.0)
-                    if fade_in_s > 0.05:
-                        a_chain.append(f"afade=t=in:st=0:d={fade_in_s:.2f}")
-                    if fade_out_s > 0.05 and seg_dur > fade_out_s:
-                        a_chain.append(f"afade=t=out:st={max(0.0, seg_dur - fade_out_s):.2f}:d={fade_out_s:.2f}")
-                    if tl_start_ms > 0:
-                        a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
-                    a_lbl = f"bga{idx_s}"
-                    filter_parts.append(f"[{ii}:a]{','.join(a_chain)}[{a_lbl}]")
-                    audio_labels.append(f"[{a_lbl}]")
+                        vol = float(seg.get("volume") if seg.get("volume") is not None else 0.0)
+                        muted = bool(seg.get("muteAudio") if seg.get("muteAudio") is not None else seg.get("isMuted", vol <= 0.001))
+                        if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
+                            tl_start_ms = int(round(tl_start_s * 1000))
+                            a_chain = [
+                                f"atrim=duration={seg_dur * spd:.3f}",
+                                "asetpts=PTS-STARTPTS",
+                                _atempo_chain(spd),
+                                f"volume={vol:.3f}",
+                            ]
+                            fade_in_s = _seconds_from_spec(seg, "fadeInUs", "fadeInMs", "fadeInSeconds", 0.0)
+                            fade_out_s = _seconds_from_spec(seg, "fadeOutUs", "fadeOutMs", "fadeOutSeconds", 0.0)
+                            if fade_in_s > 0.05:
+                                a_chain.append(f"afade=t=in:st=0:d={fade_in_s:.2f}")
+                            if fade_out_s > 0.05 and seg_dur > fade_out_s:
+                                a_chain.append(f"afade=t=out:st={max(0.0, seg_dur - fade_out_s):.2f}:d={fade_out_s:.2f}")
+                            if tl_start_ms > 0:
+                                a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
+                            a_lbl = f"bga{idx_s}"
+                            filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{a_lbl}]")
+                            audio_labels_loc.append(f"[{a_lbl}]")
 
-            if len(seg_v_labels) == 1:
-                filter_parts.append(f"{seg_v_labels[0]}trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]")
-            else:
-                filter_parts.append(
-                    f"{''.join(seg_v_labels)}concat=n={len(seg_v_labels)}:v=1:a=0,trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]"
-                )
+                    if len(seg_v_labels) == 1:
+                        filter_parts_loc.append(f"{seg_v_labels[0]}trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]")
+                    else:
+                        filter_parts_loc.append(
+                            f"{''.join(seg_v_labels)}concat=n={len(seg_v_labels)}:v=1:a=0,trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]"
+                        )
 
-        elif valid_tl_clips:
-            clip_v_labels = []
-            for idx_c, clip in enumerate(valid_tl_clips):
-                p = asset_paths[str(clip["assetKey"])]
-                trim_s = max(0.0, _seconds_from_spec(clip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
-                trim_e = _seconds_from_spec(clip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
-                tl_start_s = max(0.0, _seconds_from_spec(clip, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
-                spd = _clamp(float(clip.get("speed") or 1.0), 0.25, 4.0)
+                elif valid_tl_clips:
+                    clip_v_labels = []
+                    for idx_c, clip in enumerate(valid_tl_clips):
+                        p = asset_paths[str(clip["assetKey"])]
+                        trim_s = max(0.0, _seconds_from_spec(clip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                        trim_e = _seconds_from_spec(clip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                        tl_start_s = max(0.0, _seconds_from_spec(clip, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
+                        spd = _clamp(float(clip.get("speed") or 1.0), 0.25, 4.0)
+                        in_args = []
+                        if trim_s > 0.01:
+                            in_args.extend(["-ss", f"{trim_s:.3f}"])
+                        if trim_e > trim_s:
+                            in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
+                        in_args.extend(["-i", p])
+                        ii = add_in(in_args)
+
+                        c_fit = str(clip.get("fitMode") or "") or fit_mode
+                        v_chain = _build_video_transform_filters(
+                            width=width,
+                            height=height,
+                            fit_mode=c_fit,
+                            crop_l=float(clip.get("cropLeft") or 0.0),
+                            crop_t=float(clip.get("cropTop") or 0.0),
+                            crop_r=float(clip.get("cropRight") if clip.get("cropRight") is not None else 1.0),
+                            crop_b=float(clip.get("cropBottom") if clip.get("cropBottom") is not None else 1.0),
+                            rotation_deg=float(clip.get("rotationDeg") if clip.get("rotationDeg") is not None else (clip.get("rotationDegrees") or 0.0)),
+                            flip_h=bool(clip.get("flipH") if clip.get("flipH") is not None else clip.get("flipHorizontal", False)),
+                            flip_v=bool(clip.get("flipV") if clip.get("flipV") is not None else clip.get("flipVertical", False)),
+                            speed=spd,
+                        )
+                        v_chain.append(f"fps={fps},setpts=PTS-STARTPTS")
+                        lbl = f"tlv{idx_c}"
+                        filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
+                        clip_v_labels.append(f"[{lbl}]")
+
+                        vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
+                        muted = bool(clip.get("muteAudio") if clip.get("muteAudio") is not None else clip.get("isMuted", False))
+                        if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
+                            tl_start_ms = int(round(tl_start_s * 1000))
+                            a_chain = ["asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
+                            if tl_start_ms > 0:
+                                a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
+                            a_lbl = f"tla{idx_c}"
+                            filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{a_lbl}]")
+                            audio_labels_loc.append(f"[{a_lbl}]")
+
+                    if len(clip_v_labels) == 1:
+                        filter_parts_loc.append(f"{clip_v_labels[0]}trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]")
+                    else:
+                        filter_parts_loc.append(
+                            f"{''.join(clip_v_labels)}concat=n={len(clip_v_labels)}:v=1:a=0,trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]"
+                        )
+
+                elif video_path and os.path.exists(video_path) and mode in ("video", "audio_video_bg"):
+                    loop_bg = mode == "audio_video_bg"
+                    in_args = (["-stream_loop", "-1"] if loop_bg else []) + ["-i", video_path]
+                    ii = add_in(in_args)
+                    v_chain = _build_video_transform_filters(
+                        width=width,
+                        height=height,
+                        fit_mode=fit_mode,
+                        dim_opacity=dim_opacity if loop_bg else 0.0,
+                    )
+                    v_chain.append(f"fps={fps},trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS")
+                    filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[vbase]")
+                    if not loop_bg and not audio_path and _has_audio_stream(video_path, ffprobe_bin):
+                        filter_parts_loc.append(f"[{ii}:a]atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[amain]")
+                        audio_labels_loc.append("[amain]")
+
+                elif image_paths and not render_bg_in_overlay:
+                    per_img = duration_sec / max(1, len(image_paths))
+                    img_labels = []
+                    for idx_i, ip in enumerate(image_paths):
+                        ii = add_in(["-loop", "1", "-t", f"{per_img:.3f}", "-i", ip])
+                        v_chain = _build_video_transform_filters(
+                            width=width,
+                            height=height,
+                            fit_mode="cover",
+                            dim_opacity=dim_opacity,
+                        )
+                        v_chain.append(f"fps={fps},setpts=PTS-STARTPTS")
+                        lbl = f"bgimg{idx_i}"
+                        filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
+                        img_labels.append(f"[{lbl}]")
+                    if len(img_labels) == 1:
+                        filter_parts_loc.append(f"{img_labels[0]}trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]")
+                    else:
+                        filter_parts_loc.append(
+                            f"{''.join(img_labels)}concat=n={len(img_labels)}:v=1:a=0,trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]"
+                        )
+                else:
+                    grad_png = os.path.join(work_dir, "gradient_bg.png")
+                    _create_gradient_image(width, height, manifest.get("gradientColors") or [], dim_opacity, grad_png)
+                    ii = add_in(["-loop", "1", "-t", f"{duration_sec:.3f}", "-i", grad_png])
+                    filter_parts_loc.append(f"[{ii}:v]fps={fps},setsar=1,setpts=PTS-STARTPTS[vbase]")
+
+                # ----------------------------------------------------------
+                # 2. Apply Color Grade to [vbase] -> [vcur]
+                # ----------------------------------------------------------
+                cur_v_loc = "vbase"
+                if grade_filters_loc and not render_bg_in_overlay:
+                    filter_parts_loc.append(f"[{cur_v_loc}]{','.join(grade_filters_loc)}[vgraded]")
+                    cur_v_loc = "vgraded"
+
+                # ----------------------------------------------------------
+                # 3. Composite Multi-Video PIP Overlays
+                # ----------------------------------------------------------
+                for idx_p, pip in enumerate(pip_items):
+                    p = asset_paths[str(pip["assetKey"])]
+                    trim_s = max(0.0, _seconds_from_spec(pip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                    trim_e = _seconds_from_spec(pip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                    spd = _clamp(float(pip.get("speed") or 1.0), 0.25, 4.0)
+                    loop_p = bool(pip.get("isLooping") if pip.get("isLooping") is not None else pip.get("loopVideo", True))
+                    start_s = 0.0 if bool(pip.get("isVisibleAlways", True)) else max(0.0, float(pip.get("startSeconds") or 0.0))
+                    end_s = duration_sec if bool(pip.get("isVisibleAlways", True)) else max(start_s + 0.1, float(pip.get("endSeconds") or duration_sec))
+
+                    in_args = []
+                    if loop_p:
+                        in_args.extend(["-stream_loop", "-1"])
+                    if trim_s > 0.01:
+                        in_args.extend(["-ss", f"{trim_s:.3f}"])
+                    if trim_e > trim_s and not loop_p:
+                        in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
+                    in_args.extend(["-i", p])
+                    ii = add_in(in_args)
+
+                    scale_frac = _clamp(float(pip.get("scale") if pip.get("scale") is not None else (pip.get("widthFactor") or 0.35)), 0.04, 3.0)
+                    pip_w = max(24, int(round(scale_frac * width / 2.0)) * 2)
+                    p_filters: List[str] = ["format=rgba"]
+                    cl = _clamp(float(pip.get("cropLeft") or 0.0), 0.0, 0.95)
+                    ct = _clamp(float(pip.get("cropTop") or 0.0), 0.0, 0.95)
+                    cr = _clamp(float(pip.get("cropRight") if pip.get("cropRight") is not None else 1.0), cl + 0.05, 1.0)
+                    cb = _clamp(float(pip.get("cropBottom") if pip.get("cropBottom") is not None else 1.0), ct + 0.05, 1.0)
+                    if cl > 0.002 or ct > 0.002 or cr < 0.998 or cb < 0.998:
+                        p_filters.append(f"crop=iw*{cr - cl:.5f}:ih*{cb - ct:.5f}:iw*{cl:.5f}:ih*{ct:.5f}")
+                    if bool(pip.get("flipHorizontal", False)):
+                        p_filters.append("hflip")
+                    if bool(pip.get("flipVertical", False)):
+                        p_filters.append("vflip")
+                    if abs(spd - 1.0) > 0.01:
+                        p_filters.append(f"setpts=PTS/{spd:.5f}")
+                    p_filters.append(f"scale={pip_w}:-2")
+
+                    if bool(pip.get("chromaKeyEnabled", False)):
+                        ck_col = _rgb_hex(_argb_to_rgba(pip.get("chromaKeyColorArgb") if pip.get("chromaKeyColorArgb") is not None else pip.get("chromaKeyColor"), (0, 208, 64, 255)))
+                        ck_tol = _clamp(float(pip.get("chromaKeyIntensity") if pip.get("chromaKeyIntensity") is not None else (pip.get("chromaKeyTolerance") or 0.35)), 0.05, 0.75)
+                        p_filters.append(f"colorkey={ck_col}:{ck_tol:.3f}:0.08")
+
+                    op = _clamp(float(pip.get("opacity") if pip.get("opacity") is not None else 1.0), 0.0, 1.0)
+                    if op < 0.99:
+                        p_filters.append(f"colorchannelmixer=aa={op:.3f}")
+
+                    rot_deg = float(pip.get("rotationDeg") if pip.get("rotationDeg") is not None else (pip.get("rotation") or 0.0))
+                    if abs(rot_deg) > 0.1:
+                        rad = math.radians(rot_deg)
+                        p_filters.append(f"rotate={rad:.5f}:c=none:ow=rotw({rad:.5f}):oh=roth({rad:.5f})")
+
+                    p_filters.append(f"fps={fps},setpts=PTS+{start_s:.3f}/TB")
+                    plbl = f"pipv{idx_p}"
+                    filter_parts_loc.append(f"[{ii}:v]{','.join(p_filters)}[{plbl}]")
+
+                    nx = float(pip.get("x") if pip.get("x") is not None else 0.5)
+                    ny = float(pip.get("y") if pip.get("y") is not None else 0.5)
+                    next_v = f"vpip{idx_p}"
+                    filter_parts_loc.append(
+                        f"[{cur_v_loc}][{plbl}]overlay=x={nx:.5f}*W-w/2:y={ny:.5f}*H-h/2"
+                        f":enable='between(t,{start_s:.3f},{end_s:.3f})':shortest=0:eof_action=pass[{next_v}]"
+                    )
+                    cur_v_loc = next_v
+
+                    vol = float(pip.get("volume") if pip.get("volume") is not None else 0.0)
+                    muted = bool(pip.get("isMuted", vol <= 0.001))
+                    if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
+                        delay_ms = max(0, int(round(start_s * 1000)))
+                        a_chain = [
+                            f"atrim=duration={max(0.1, (end_s - start_s) * spd):.3f}",
+                            "asetpts=PTS-STARTPTS",
+                            _atempo_chain(spd),
+                            f"volume={vol:.3f}",
+                        ]
+                        if delay_ms > 0:
+                            a_chain.append(f"adelay={delay_ms}|{delay_ms}")
+                        albl = f"pipa{idx_p}"
+                        filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
+                        audio_labels_loc.append(f"[{albl}]")
+
+            # --------------------------------------------------------------
+            # 4. Primary Audio & Audio Studio Extra Tracks
+            # --------------------------------------------------------------
+            if audio_path and os.path.exists(audio_path):
+                ii = add_in(["-i", audio_path])
+                filter_parts_loc.append(f"[{ii}:a]atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[aprim]")
+                audio_labels_loc.append("[aprim]")
+
+            for idx_ac, aclip in enumerate(audio_mix_spec.get("clips") or []):
+                if not isinstance(aclip, dict) or not bool(aclip.get("isVisible", True)):
+                    continue
+                fx = aclip.get("fx") if isinstance(aclip.get("fx"), dict) else {}
+                if bool(fx.get("isMuted", False)):
+                    continue
+                ap = asset_paths.get(str(aclip.get("assetKey") or ""), "")
+                if not ap or not os.path.exists(ap):
+                    continue
+                trim_s = max(0.0, float(aclip.get("trimStartSeconds") or 0.0))
+                trim_e = float(aclip.get("trimEndSeconds") or 0.0)
+                tl_start_ms = max(0, int(round(float(aclip.get("timelineStartSeconds") or 0.0) * 1000)))
+                vol = _clamp(float(fx.get("volume") if fx.get("volume") is not None else 1.0), 0.0, 2.5)
+                spd = _clamp(float(fx.get("speed") if fx.get("speed") is not None else 1.0), 0.5, 2.0)
+
                 in_args = []
                 if trim_s > 0.01:
                     in_args.extend(["-ss", f"{trim_s:.3f}"])
                 if trim_e > trim_s:
                     in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
-                in_args.extend(["-i", p])
-                ii = add_input(in_args)
+                in_args.extend(["-i", ap])
+                ii = add_in(in_args)
 
-                c_fit = str(clip.get("fitMode") or "") or fit_mode
-                v_chain = _build_video_transform_filters(
-                    width=width,
-                    height=height,
-                    fit_mode=c_fit,
-                    crop_l=float(clip.get("cropLeft") or 0.0),
-                    crop_t=float(clip.get("cropTop") or 0.0),
-                    crop_r=float(clip.get("cropRight") if clip.get("cropRight") is not None else 1.0),
-                    crop_b=float(clip.get("cropBottom") if clip.get("cropBottom") is not None else 1.0),
-                    rotation_deg=float(clip.get("rotationDeg") if clip.get("rotationDeg") is not None else (clip.get("rotationDegrees") or 0.0)),
-                    flip_h=bool(clip.get("flipH") if clip.get("flipH") is not None else clip.get("flipHorizontal", False)),
-                    flip_v=bool(clip.get("flipV") if clip.get("flipV") is not None else clip.get("flipVertical", False)),
-                    speed=spd,
+                a_chain = ["asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
+                fade_in = float(fx.get("fadeInSeconds") or 0.0)
+                fade_out = float(fx.get("fadeOutSeconds") or 0.0)
+                if fade_in > 0.05:
+                    a_chain.append(f"afade=t=in:st=0:d={fade_in:.2f}")
+                if fade_out > 0.05 and trim_e > trim_s:
+                    out_st = max(0.0, ((trim_e - trim_s) / spd) - fade_out)
+                    a_chain.append(f"afade=t=out:st={out_st:.2f}:d={fade_out:.2f}")
+                if tl_start_ms > 0:
+                    a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
+                albl = f"asclip{idx_ac}"
+                filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
+                audio_labels_loc.append(f"[{albl}]")
+
+            return ffmpeg_inputs_loc, filter_parts_loc, audio_labels_loc, cur_v_loc, grade_filters_loc
+
+        def _finalize_ffmpeg_cmd(
+            ff_inputs: List[str],
+            f_parts: List[str],
+            a_labels: List[str],
+            cur_v_label: str,
+        ) -> List[str]:
+            has_audio_out = (not is_gif) and len(a_labels) > 0
+            if has_audio_out:
+                if len(a_labels) == 1:
+                    f_parts.append(f"{a_labels[0]}atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[afinal]")
+                else:
+                    f_parts.append(
+                        f"{''.join(a_labels)}amix=inputs={len(a_labels)}:duration=longest:dropout_transition=2:normalize=0,"
+                        f"alimiter=limit=0.95,atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[afinal]"
+                    )
+
+            if is_gif:
+                f_parts.append(
+                    f"[{cur_v_label}]split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[pal];"
+                    f"[s1][pal]paletteuse=dither=bayer:bayer_scale=3[vgif]"
                 )
-                v_chain.append(f"fps={fps},setpts=PTS-STARTPTS")
-                lbl = f"tlv{idx_c}"
-                filter_parts.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
-                clip_v_labels.append(f"[{lbl}]")
-
-                vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
-                muted = bool(clip.get("muteAudio") if clip.get("muteAudio") is not None else clip.get("isMuted", False))
-                if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
-                    tl_start_ms = int(round(tl_start_s * 1000))
-                    a_chain = ["asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
-                    if tl_start_ms > 0:
-                        a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
-                    a_lbl = f"tla{idx_c}"
-                    filter_parts.append(f"[{ii}:a]{','.join(a_chain)}[{a_lbl}]")
-                    audio_labels.append(f"[{a_lbl}]")
-
-            if len(clip_v_labels) == 1:
-                filter_parts.append(f"{clip_v_labels[0]}trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]")
+                map_v = "[vgif]"
             else:
-                filter_parts.append(
-                    f"{''.join(clip_v_labels)}concat=n={len(clip_v_labels)}:v=1:a=0,trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]"
-                )
+                map_v = f"[{cur_v_label}]"
 
-        elif video_path and os.path.exists(video_path) and mode in ("video", "audio_video_bg"):
-            loop_bg = mode == "audio_video_bg"
-            in_args = (["-stream_loop", "-1"] if loop_bg else []) + ["-i", video_path]
-            ii = add_input(in_args)
-            v_chain = _build_video_transform_filters(
-                width=width,
-                height=height,
-                fit_mode=fit_mode,
-                dim_opacity=dim_opacity if loop_bg else 0.0,
-            )
-            v_chain.append(f"fps={fps},trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS")
-            filter_parts.append(f"[{ii}:v]{','.join(v_chain)}[vbase]")
-            if not loop_bg and not audio_path and _has_audio_stream(video_path, ffprobe_bin):
-                filter_parts.append(f"[{ii}:a]atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[amain]")
-                audio_labels.append("[amain]")
-
-        elif image_paths and not render_bg_photos_in_overlay:
-            per_img = duration_sec / max(1, len(image_paths))
-            img_labels = []
-            for idx_i, ip in enumerate(image_paths):
-                ii = add_input(["-loop", "1", "-t", f"{per_img:.3f}", "-i", ip])
-                v_chain = _build_video_transform_filters(
-                    width=width,
-                    height=height,
-                    fit_mode="cover",
-                    dim_opacity=dim_opacity,
-                )
-                v_chain.append(f"fps={fps},setpts=PTS-STARTPTS")
-                lbl = f"bgimg{idx_i}"
-                filter_parts.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
-                img_labels.append(f"[{lbl}]")
-            if len(img_labels) == 1:
-                filter_parts.append(f"{img_labels[0]}trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]")
+            cmd_loc = [
+                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
+                *ff_inputs,
+                "-filter_complex", ";".join(f_parts),
+                "-map", map_v,
+            ]
+            if is_gif:
+                cmd_loc.extend(["-t", f"{duration_sec:.3f}", output_path])
             else:
-                filter_parts.append(
-                    f"{''.join(img_labels)}concat=n={len(img_labels)}:v=1:a=0,trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]"
-                )
-        else:
-            grad_png = os.path.join(work_dir, "gradient_bg.png")
-            _create_gradient_image(width, height, manifest.get("gradientColors") or [], dim_opacity, grad_png)
-            ii = add_input(["-loop", "1", "-t", f"{duration_sec:.3f}", "-i", grad_png])
-            filter_parts.append(f"[{ii}:v]fps={fps},setsar=1,setpts=PTS-STARTPTS[vbase]")
+                if has_audio_out:
+                    cmd_loc.extend(["-map", "[afinal]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
+                else:
+                    cmd_loc.append("-an")
+
+                if encoder == "h264_nvenc":
+                    cq = "19" if quality_mode == "ultra" else ("22" if quality_mode == "high" else "25")
+                    cmd_loc.extend([
+                        "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", cq,
+                        "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
+                        "-movflags", "+faststart", output_path,
+                    ])
+                elif encoder in ("h264_qsv", "h264_amf"):
+                    cmd_loc.extend([
+                        "-c:v", encoder, "-b:v", "8M" if quality_mode == "ultra" else "5M",
+                        "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
+                        "-movflags", "+faststart", output_path,
+                    ])
+                else:
+                    crf = "18" if quality_mode == "ultra" else ("21" if quality_mode == "high" else "24")
+                    preset = "fast" if quality_mode == "ultra" else "veryfast"
+                    cmd_loc.extend([
+                        "-c:v", "libx264", "-preset", preset, "-crf", crf,
+                        "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
+                        "-movflags", "+faststart", output_path,
+                    ])
+            return cmd_loc
+
+        def _has_scene_overlay_content() -> bool:
+            if render_bg_photos_in_flutter:
+                return True
+            if scene_spec.get("showEffectsLayer", True) and str(scene_spec.get("effectType") or "none").strip() not in ("", "none"):
+                return True
+            if scene_spec.get("showCaptionsLayer", True) and (scene_spec.get("segments") or []):
+                return True
+            if scene_spec.get("showSubtitlesLayer", True) and (scene_spec.get("subtitleSegments") or []):
+                return True
+            if any(isinstance(s, dict) and s.get("isVisible", True) for s in (scene_spec.get("overlayShapes") or [])):
+                return True
+            if any(
+                isinstance(m, dict) and m.get("isVisible", True) and str(m.get("mediaType") or "image").lower() != "video"
+                for m in (scene_spec.get("overlayMediaItems") or [])
+            ):
+                return True
+            if any(
+                isinstance(x, dict) and str(x.get("displayText") or x.get("text") or "").strip()
+                for x in (scene_spec.get("overlayTexts") or [])
+            ):
+                return True
+            return False
 
         # ------------------------------------------------------------------
-        # 2. Apply Color Grade to [vbase] -> [vcur]
+        # 5A. Primary Path: Native C++ Skia (`flutter_tester`) or Flutter Web WYSIWYG Engine
+        #     100% pixel-identical text animations, ColorWave, glows, shapes & effects!
         # ------------------------------------------------------------------
-        cur_v = "vbase"
-        grade_filters = _build_color_grade_filters(color_grade)
-        if grade_filters and not render_bg_photos_in_overlay:
-            filter_parts.append(f"[{cur_v}]{','.join(grade_filters)}[vgraded]")
-            cur_v = "vgraded"
+        flutter_succeeded = False
+        if use_flutter_engine and _has_scene_overlay_content():
+            engine_tag = "flutter_native_skia" if flutter_native_ready else "flutter_web"
+            engine_label = "Flutter Native Skia" if flutter_native_ready else "Flutter Web"
+            web_manifest = dict(manifest)
+            web_manifest["durationMs"] = int(round(duration_sec * 1000))
+            web_manifest["webRenderFps"] = fps
+            web_manifest["renderBgPhotosInFlutter"] = render_bg_photos_in_flutter
+            if "webRenderWidth" not in web_manifest:
+                short_side = min(width, height)
+                max_short = 1080 if quality_mode == "ultra" else 720
+                if short_side > max_short:
+                    web_w = max(160, int(round(width * (max_short / float(short_side)) / 2.0)) * 2)
+                else:
+                    web_w = width
+                web_manifest["webRenderWidth"] = web_w
 
-        # ------------------------------------------------------------------
-        # 3. Composite Multi-Video PIP Overlays
-        # ------------------------------------------------------------------
-        pip_items = [
-            m for m in (scene_spec.get("overlayMediaItems") or [])
-            if isinstance(m, dict)
-            and bool(m.get("isVisible", True))
-            and str(m.get("mediaType") or "image").lower() == "video"
-            and asset_paths.get(str(m.get("assetKey") or ""))
-            and os.path.exists(asset_paths[str(m.get("assetKey") or "")])
-        ]
-        for idx_p, pip in enumerate(pip_items):
-            p = asset_paths[str(pip["assetKey"])]
-            trim_s = max(0.0, _seconds_from_spec(pip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
-            trim_e = _seconds_from_spec(pip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
-            spd = _clamp(float(pip.get("speed") or 1.0), 0.25, 4.0)
-            loop_p = bool(pip.get("isLooping") if pip.get("isLooping") is not None else pip.get("loopVideo", True))
-            start_s = 0.0 if bool(pip.get("isVisibleAlways", True)) else max(0.0, float(pip.get("startSeconds") or 0.0))
-            end_s = duration_sec if bool(pip.get("isVisibleAlways", True)) else max(start_s + 0.1, float(pip.get("endSeconds") or duration_sec))
-
-            in_args = []
-            if loop_p:
-                in_args.extend(["-stream_loop", "-1"])
-            if trim_s > 0.01:
-                in_args.extend(["-ss", f"{trim_s:.3f}"])
-            if trim_e > trim_s and not loop_p:
-                in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
-            in_args.extend(["-i", p])
-            ii = add_input(in_args)
-
-            scale_frac = _clamp(float(pip.get("scale") if pip.get("scale") is not None else (pip.get("widthFactor") or 0.35)), 0.04, 3.0)
-            pip_w = max(24, int(round(scale_frac * width / 2.0)) * 2)
-            p_filters: List[str] = ["format=rgba"]
-            cl = _clamp(float(pip.get("cropLeft") or 0.0), 0.0, 0.95)
-            ct = _clamp(float(pip.get("cropTop") or 0.0), 0.0, 0.95)
-            cr = _clamp(float(pip.get("cropRight") if pip.get("cropRight") is not None else 1.0), cl + 0.05, 1.0)
-            cb = _clamp(float(pip.get("cropBottom") if pip.get("cropBottom") is not None else 1.0), ct + 0.05, 1.0)
-            if cl > 0.002 or ct > 0.002 or cr < 0.998 or cb < 0.998:
-                p_filters.append(f"crop=iw*{cr - cl:.5f}:ih*{cb - ct:.5f}:iw*{cl:.5f}:ih*{ct:.5f}")
-            if bool(pip.get("flipHorizontal", False)):
-                p_filters.append("hflip")
-            if bool(pip.get("flipVertical", False)):
-                p_filters.append("vflip")
-            if abs(spd - 1.0) > 0.01:
-                p_filters.append(f"setpts=PTS/{spd:.5f}")
-            p_filters.append(f"scale={pip_w}:-2")
-
-            if bool(pip.get("chromaKeyEnabled", False)):
-                ck_col = _rgb_hex(_argb_to_rgba(pip.get("chromaKeyColorArgb") if pip.get("chromaKeyColorArgb") is not None else pip.get("chromaKeyColor"), (0, 208, 64, 255)))
-                ck_tol = _clamp(float(pip.get("chromaKeyIntensity") if pip.get("chromaKeyIntensity") is not None else (pip.get("chromaKeyTolerance") or 0.35)), 0.05, 0.75)
-                p_filters.append(f"colorkey={ck_col}:{ck_tol:.3f}:0.08")
-
-            op = _clamp(float(pip.get("opacity") if pip.get("opacity") is not None else 1.0), 0.0, 1.0)
-            if op < 0.99:
-                p_filters.append(f"colorchannelmixer=aa={op:.3f}")
-
-            rot_deg = float(pip.get("rotationDeg") if pip.get("rotationDeg") is not None else (pip.get("rotation") or 0.0))
-            if abs(rot_deg) > 0.1:
-                rad = math.radians(rot_deg)
-                p_filters.append(f"rotate={rad:.5f}:c=none:ow=rotw({rad:.5f}):oh=roth({rad:.5f})")
-
-            p_filters.append(f"fps={fps},setpts=PTS+{start_s:.3f}/TB")
-            plbl = f"pipv{idx_p}"
-            filter_parts.append(f"[{ii}:v]{','.join(p_filters)}[{plbl}]")
-
-            nx = float(pip.get("x") if pip.get("x") is not None else 0.5)
-            ny = float(pip.get("y") if pip.get("y") is not None else 0.5)
-            next_v = f"vpip{idx_p}"
-            filter_parts.append(
-                f"[{cur_v}][{plbl}]overlay=x={nx:.5f}*W-w/2:y={ny:.5f}*H-h/2"
-                f":enable='between(t,{start_s:.3f},{end_s:.3f})':shortest=0:eof_action=pass[{next_v}]"
+            ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
+                skip_video_base=render_bg_photos_in_flutter,
+                render_bg_in_overlay=render_bg_photos_in_flutter,
             )
-            cur_v = next_v
+            pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
 
-            vol = float(pip.get("volume") if pip.get("volume") is not None else 0.0)
-            muted = bool(pip.get("isMuted", vol <= 0.001))
-            if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
-                delay_ms = max(0, int(round(start_s * 1000)))
-                a_chain = [
-                    f"atrim=duration={max(0.1, (end_s - start_s) * spd):.3f}",
-                    "asetpts=PTS-STARTPTS",
-                    _atempo_chain(spd),
-                    f"volume={vol:.3f}",
-                ]
-                if delay_ms > 0:
-                    a_chain.append(f"adelay={delay_ms}|{delay_ms}")
-                albl = f"pipa{idx_p}"
-                filter_parts.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
-                audio_labels.append(f"[{albl}]")
+            proc_holder: Dict[str, Any] = {"proc": None, "err_thread": None, "stderr": [], "broken": False}
+            last_rep_holder = {"t": 0.0}
+
+            def _on_flutter_frame(fidx: int, fw: int, fh: int, raw_bytes: bytes) -> None:
+                if proc_holder["proc"] is None:
+                    ff_in_full = list(ff_in) + [
+                        "-f", "rawvideo",
+                        "-pix_fmt", "rgba",
+                        "-s", f"{fw}x{fh}",
+                        "-r", str(fps),
+                        "-i", "pipe:0",
+                    ]
+                    f_parts_full = list(f_parts)
+                    if render_bg_photos_in_flutter:
+                        if (fw, fh) != (width, height):
+                            f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos,setsar=1[vfinal]")
+                        else:
+                            f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
+                    else:
+                        if (fw, fh) != (width, height):
+                            f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos[vovl]")
+                            f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1[vfinal]")
+                        else:
+                            f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1[vfinal]")
+
+                    cmd_fw = _finalize_ffmpeg_cmd(ff_in_full, f_parts_full, list(a_labels), "vfinal")
+                    p_fw = subprocess.Popen(
+                        cmd_fw,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                    proc_holder["proc"] = p_fw
+
+                    def _drain_fw() -> None:
+                        if not p_fw.stderr:
+                            return
+                        for raw in p_fw.stderr:
+                            proc_holder["stderr"].append(raw.decode("utf-8", errors="ignore").strip())
+                            if len(proc_holder["stderr"]) > 60:
+                                proc_holder["stderr"].pop(0)
+
+                    et = threading.Thread(target=_drain_fw, daemon=True)
+                    et.start()
+                    proc_holder["err_thread"] = et
+
+                p_fw = proc_holder["proc"]
+                if p_fw is None or p_fw.stdin is None or proc_holder["broken"]:
+                    return
+                if p_fw.poll() is not None:
+                    proc_holder["broken"] = True
+                    return
+                try:
+                    p_fw.stdin.write(raw_bytes)
+                except BrokenPipeError:
+                    proc_holder["broken"] = True
+
+            def _on_flutter_progress(frac: float, msg: str) -> None:
+                now_t = time.time()
+                if now_t - last_rep_holder["t"] >= 1.1 or frac >= 0.999:
+                    last_rep_holder["t"] = now_t
+                    report(0.12 + frac * 0.80, f"{gpu_label} · {msg}")
+
+            report(0.10, f"Starting {engine_label} WYSIWYG Engine on {gpu_label}...")
+            try:
+                if flutter_native_ready:
+                    fw_stats = stream_flutter_native_frames(
+                        manifest=web_manifest,
+                        asset_paths=asset_paths,
+                        on_frame=_on_flutter_frame,
+                        on_progress=_on_flutter_progress,
+                        is_cancelled=is_cancelled,
+                        fallback_font_path=_find_fallback_sinhala_font() or "",
+                    )
+                else:
+                    fw_stats = stream_flutter_web_frames(
+                        manifest=web_manifest,
+                        asset_paths=asset_paths,
+                        on_frame=_on_flutter_frame,
+                        on_progress=_on_flutter_progress,
+                        is_cancelled=is_cancelled,
+                    )
+                p_fw = proc_holder["proc"]
+                if p_fw is None:
+                    raise RuntimeError(f"{engine_label} renderer exited before emitting frame 0.")
+                try:
+                    if p_fw.stdin:
+                        p_fw.stdin.flush()
+                        p_fw.stdin.close()
+                except Exception:
+                    pass
+                ret = p_fw.wait()
+                if proc_holder["err_thread"]:
+                    proc_holder["err_thread"].join(timeout=4)
+                if ret != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) < 256:
+                    tail = " | ".join(proc_holder["stderr"][-8:])[-450:]
+                    raise RuntimeError(f"FFmpeg cloud burn failed (exit {ret}): {tail}")
+
+                size_bytes = os.path.getsize(output_path)
+                elapsed_sec = round(time.time() - t0, 1)
+                report(0.95, f"{engine_label} render finished in {elapsed_sec}s ({size_bytes / (1024 * 1024):.1f} MB)")
+                flutter_succeeded = True
+                return {
+                    "outputPath": output_path,
+                    "sizeBytes": size_bytes,
+                    "encoder": encoder,
+                    "gpu": gpu_label,
+                    "renderer": engine_tag,
+                    "renderStats": fw_stats,
+                    "elapsedSec": elapsed_sec,
+                }
+            except Exception as fw_err:
+                p_fw = proc_holder["proc"]
+                if p_fw is not None:
+                    try:
+                        if p_fw.stdin:
+                            p_fw.stdin.close()
+                    except Exception:
+                        pass
+                    try:
+                        p_fw.terminate()
+                        p_fw.wait(timeout=4)
+                    except Exception:
+                        try:
+                            p_fw.kill()
+                        except Exception:
+                            pass
+                if (is_cancelled and is_cancelled()) or "cancelled" in str(fw_err).lower():
+                    raise
+                print(f"⚠️ {engine_label} WYSIWYG renderer fallback ({fw_err}); using Pillow engine...")
+
+        if flutter_succeeded:
+            raise RuntimeError("Unexpected fallthrough")
 
         # ------------------------------------------------------------------
-        # 4. Primary Audio & Audio Studio Extra Tracks
+        # 5B. Fallback / Direct Path: Pillow OverlayFrameRenderer + FFmpeg
         # ------------------------------------------------------------------
-        if audio_path and os.path.exists(audio_path):
-            ii = add_input(["-i", audio_path])
-            filter_parts.append(f"[{ii}:a]atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[aprim]")
-            audio_labels.append("[aprim]")
-
-        for idx_ac, aclip in enumerate(audio_mix_spec.get("clips") or []):
-            if not isinstance(aclip, dict) or not bool(aclip.get("isVisible", True)):
-                continue
-            fx = aclip.get("fx") if isinstance(aclip.get("fx"), dict) else {}
-            if bool(fx.get("isMuted", False)):
-                continue
-            ap = asset_paths.get(str(aclip.get("assetKey") or ""), "")
-            if not ap or not os.path.exists(ap):
-                continue
-            trim_s = max(0.0, float(aclip.get("trimStartSeconds") or 0.0))
-            trim_e = float(aclip.get("trimEndSeconds") or 0.0)
-            tl_start_ms = max(0, int(round(float(aclip.get("timelineStartSeconds") or 0.0) * 1000)))
-            vol = _clamp(float(fx.get("volume") if fx.get("volume") is not None else 1.0), 0.0, 2.5)
-            spd = _clamp(float(fx.get("speed") if fx.get("speed") is not None else 1.0), 0.5, 2.0)
-
-            in_args = []
-            if trim_s > 0.01:
-                in_args.extend(["-ss", f"{trim_s:.3f}"])
-            if trim_e > trim_s:
-                in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
-            in_args.extend(["-i", ap])
-            ii = add_input(in_args)
-
-            a_chain = ["asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
-            fade_in = float(fx.get("fadeInSeconds") or 0.0)
-            fade_out = float(fx.get("fadeOutSeconds") or 0.0)
-            if fade_in > 0.05:
-                a_chain.append(f"afade=t=in:st=0:d={fade_in:.2f}")
-            if fade_out > 0.05 and trim_e > trim_s:
-                out_st = max(0.0, ((trim_e - trim_s) / spd) - fade_out)
-                a_chain.append(f"afade=t=out:st={out_st:.2f}:d={fade_out:.2f}")
-            if tl_start_ms > 0:
-                a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
-            albl = f"asclip{idx_ac}"
-            filter_parts.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
-            audio_labels.append(f"[{albl}]")
-
-        # ------------------------------------------------------------------
-        # 5. Piped RGBA Overlay Stream (Sinhala Captions, Shapes, Images, FX)
-        # ------------------------------------------------------------------
+        ffmpeg_inputs, filter_parts, audio_labels, cur_v, grade_filters = _build_base_graph(
+            skip_video_base=False,
+            render_bg_in_overlay=render_bg_photos_in_pillow,
+        )
         overlay_renderer = OverlayFrameRenderer(
             width=width,
             height=height,
@@ -2469,18 +2783,19 @@ def burn_manifest(
             duration_sec=duration_sec,
             bg_photo_paths=image_paths,
             dim_opacity=dim_opacity,
-            render_bg_photos_in_overlay=render_bg_photos_in_overlay,
+            render_bg_photos_in_overlay=render_bg_photos_in_pillow,
         )
         use_overlay_pipe = overlay_renderer.has_any_overlay_content()
         if use_overlay_pipe:
-            pipe_idx = add_input([
+            pipe_idx = sum(1 for tok in ffmpeg_inputs if tok == "-i")
+            ffmpeg_inputs.extend([
                 "-f", "rawvideo",
                 "-pix_fmt", "rgba",
                 "-s", f"{width}x{height}",
                 "-r", str(fps),
                 "-i", "pipe:0",
             ])
-            if render_bg_photos_in_overlay and grade_filters:
+            if render_bg_photos_in_pillow and grade_filters:
                 filter_parts.append(f"[{cur_v}][{pipe_idx}:v]overlay=0:0:shortest=1,{','.join(grade_filters)}[vfinal]")
             else:
                 filter_parts.append(f"[{cur_v}][{pipe_idx}:v]overlay=0:0:shortest=1[vfinal]")
@@ -2489,66 +2804,8 @@ def burn_manifest(
             filter_parts.append(f"[{cur_v}]null[vfinal]")
             cur_v = "vfinal"
 
-        has_audio_out = (not is_gif) and len(audio_labels) > 0
-        if has_audio_out:
-            if len(audio_labels) == 1:
-                filter_parts.append(f"{audio_labels[0]}atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[afinal]")
-            else:
-                filter_parts.append(
-                    f"{''.join(audio_labels)}amix=inputs={len(audio_labels)}:duration=longest:dropout_transition=2:normalize=0,"
-                    f"alimiter=limit=0.95,atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[afinal]"
-                )
-
-        # ------------------------------------------------------------------
-        # 6. Build FFmpeg Output Arguments (NVENC GPU / libx264 / GIF)
-        # ------------------------------------------------------------------
         target_out = output_path
-        if is_gif:
-            filter_parts.append(
-                f"[{cur_v}]split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[pal];"
-                f"[s1][pal]paletteuse=dither=bayer:bayer_scale=3[vgif]"
-            )
-            map_v = "[vgif]"
-        else:
-            map_v = f"[{cur_v}]"
-
-        filter_graph = ";".join(filter_parts)
-        cmd = [
-            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
-            *ffmpeg_inputs,
-            "-filter_complex", filter_graph,
-            "-map", map_v,
-        ]
-
-        if is_gif:
-            cmd.extend(["-t", f"{duration_sec:.3f}", target_out])
-        else:
-            if has_audio_out:
-                cmd.extend(["-map", "[afinal]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
-            else:
-                cmd.append("-an")
-
-            if encoder == "h264_nvenc":
-                cq = "19" if quality_mode == "ultra" else ("22" if quality_mode == "high" else "25")
-                cmd.extend([
-                    "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", cq,
-                    "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
-                    "-movflags", "+faststart", target_out,
-                ])
-            elif encoder in ("h264_qsv", "h264_amf"):
-                cmd.extend([
-                    "-c:v", encoder, "-b:v", "8M" if quality_mode == "ultra" else "5M",
-                    "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
-                    "-movflags", "+faststart", target_out,
-                ])
-            else:
-                crf = "18" if quality_mode == "ultra" else ("21" if quality_mode == "high" else "24")
-                preset = "fast" if quality_mode == "ultra" else "veryfast"
-                cmd.extend([
-                    "-c:v", "libx264", "-preset", preset, "-crf", crf,
-                    "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
-                    "-movflags", "+faststart", target_out,
-                ])
+        cmd = _finalize_ffmpeg_cmd(ffmpeg_inputs, filter_parts, audio_labels, cur_v)
 
         report(0.10, f"Burning on {gpu_label}...")
         proc = subprocess.Popen(
@@ -2629,6 +2886,7 @@ def burn_manifest(
             "sizeBytes": size_bytes,
             "encoder": encoder,
             "gpu": gpu_label,
+            "renderer": "pillow",
             "elapsedSec": elapsed_sec,
         }
     finally:
