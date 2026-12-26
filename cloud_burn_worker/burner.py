@@ -3265,6 +3265,17 @@ def burn_manifest(
                         and encoder == "h264_nvenc"
                         and bool(gpu_caps.get("hasScaleCudaRgba"))
                     )
+                    # When `scale_cuda` can't convert RGBA->NV12 directly, `overlay_cuda` (yuv420p+rgba)
+                    # DOES convert 1080x1920 RGBA -> YUV420P 100% on Tesla T4 CUDA cores (0% CPU swscale)!
+                    use_cuda_direct_via_overlay = (
+                        (not is_gif)
+                        and render_bg_photos_in_flutter
+                        and (not use_cuda_scale_direct)
+                        and (fw, fh) == (width, height)
+                        and encoder == "h264_nvenc"
+                        and bool(gpu_caps.get("hasOverlayCuda"))
+                        and str(gpu_caps.get("overlayCudaOvlFmt") or "") == "rgba"
+                    )
                     use_cuda_ovl = (
                         (not is_gif)
                         and (not render_bg_photos_in_flutter)
@@ -3278,6 +3289,14 @@ def burn_manifest(
                                 f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda,"
                                 f"scale_cuda={width}:{height}:format=nv12,setsar=1[vfinal]"
                             )
+                            proc_holder["used_cuda_overlay"] = True
+                        elif use_cuda_direct_via_overlay:
+                            base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "yuv420p")
+                            f_parts_full.append(
+                                f"color=c=black:s={width}x{height}:r={fps},format={base_cu_fmt},hwupload_cuda[vblk_cu]"
+                            )
+                            f_parts_full.append(f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda[vovl_cu]")
+                            f_parts_full.append("[vblk_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
                             proc_holder["used_cuda_overlay"] = True
                         elif (fw, fh) != (width, height):
                             f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos,setsar=1[vfinal]")
@@ -3302,7 +3321,7 @@ def burn_manifest(
                         f_parts_full,
                         list(a_labels),
                         "vfinal",
-                        cuda_frames=(use_cuda_ovl or use_cuda_scale_direct),
+                        cuda_frames=(use_cuda_ovl or use_cuda_scale_direct or use_cuda_direct_via_overlay),
                     )
                     p_fw = subprocess.Popen(
                         cmd_fw,

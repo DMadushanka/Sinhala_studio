@@ -535,27 +535,22 @@ class CloudDriveQueueWorker:
 
 
 def _write_bytes_inplace(dest_path: str, data: bytes) -> None:
-    """Overwrites an existing file in-place (`r+b` + truncate + fsync) so Google Drive
-    FUSE (`drivefs`) keeps the EXACT same Drive fileId owned by the mobile app."""
+    """Overwrites an existing file IN-PLACE (`wb` truncates the existing inode so
+    Google Drive preserves the exact `fileId`, AND `O_TRUNC` + `fsync` + `utime`
+    forces Colab's `drivefs` FUSE driver to flush the updated file to Drive Cloud
+    immediately instead of holding stale `r+b` buffers!)."""
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-    if os.path.exists(dest_path):
-        with open(dest_path, "r+b") as f:
-            f.seek(0)
-            f.write(data)
-            f.truncate()
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-    else:
-        with open(dest_path, "wb") as f:
-            f.write(data)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
+    with open(dest_path, "wb") as f:
+        f.write(data)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    try:
+        os.utime(dest_path, None)
+    except OSError:
+        pass
 
 
 def _copy_file_inplace(src_path: str, dest_path: str) -> None:
@@ -619,7 +614,7 @@ class MountedDriveQueueWorker:
         pattern = os.path.join(self.mydrive_dir, f"{EXPORTS_FOLDER_NAME}*")
         return sorted(d for d in glob.glob(pattern) if os.path.isdir(d))
 
-    def write_heartbeat(self, online: bool = True) -> None:
+    def write_heartbeat(self, online: bool = True) -> List[str]:
         data = {
             "online": online,
             "updatedAtMs": int(time.time() * 1000),
@@ -634,21 +629,26 @@ class MountedDriveQueueWorker:
         roots = self._root_dirs()
         if not roots:
             roots = [os.path.join(self.mydrive_dir, ROOT_FOLDER_NAME)]
+        written_paths: List[str] = []
         for rdir in roots:
             try:
                 existing = sorted(glob.glob(os.path.join(rdir, "worker_heartbeat*.json")))
                 if existing:
                     for p in existing:
                         _write_bytes_inplace(p, payload)
+                        written_paths.append(p)
                 else:
-                    _write_bytes_inplace(os.path.join(rdir, HEARTBEAT_FILE_NAME), payload)
+                    p = os.path.join(rdir, HEARTBEAT_FILE_NAME)
+                    _write_bytes_inplace(p, payload)
+                    written_paths.append(p)
             except Exception as e:
                 print(f"[Heartbeat] Warning ({rdir}): {e}")
+        return written_paths
 
     def _heartbeat_loop(self) -> None:
         while not self._stop_event.is_set():
             self.write_heartbeat(online=True)
-            self._stop_event.wait(20.0)
+            self._stop_event.wait(10.0)
 
     def _find_next_queued_job(self) -> Optional[Tuple[str, str, Dict[str, Any], str]]:
         """Returns (root_dir, job_dir, manifest, status_path) for the oldest queued job."""
@@ -855,13 +855,15 @@ class MountedDriveQueueWorker:
             shutil.rmtree(work_out_dir, ignore_errors=True)
 
     def run_forever(self, poll_interval_sec: float = 3.0) -> None:
-        self.write_heartbeat(online=True)
+        hb_paths = self.write_heartbeat(online=True) or []
         hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
         hb_thread.start()
         print("\n🚀 Sinhala Studio Cloud GPU Burner READY (Google Drive Mount Mode)!")
-        print(f"   Engine  : {self.gpu_label}")
-        print(f"   Exports : My Drive / {EXPORTS_FOLDER_NAME}/")
-        print(f"   Queue   : Watching My Drive / {ROOT_FOLDER_NAME}/{JOBS_FOLDER_NAME}/ every {poll_interval_sec}s...\n")
+        print(f"   Engine   : {self.gpu_label}")
+        print(f"   Exports  : My Drive / {EXPORTS_FOLDER_NAME}/")
+        if hb_paths:
+            print(f"   Heartbeat: {', '.join(hb_paths)} (syncing every 10s)")
+        print(f"   Queue    : Watching My Drive / {ROOT_FOLDER_NAME}/{JOBS_FOLDER_NAME}/ every {poll_interval_sec}s...\n")
         try:
             while not self._stop_event.is_set():
                 try:
