@@ -255,16 +255,23 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
 
     if gpu_name and "h264_nvenc" in encoders_txt:
         try:
+            # CRITICAL: NVIDIA Turing+ GPUs (Tesla T4 / L4 / RTX) enforce a strict
+            # minimum width of 145 px for h264_nvenc! Using 64x64 ALWAYS fails on T4!
             probe = subprocess.run(
                 [
                     ffmpeg_bin, "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                    "-f", "lavfi", "-i", "color=c=black:s=320x240:r=24:d=0.1",
+                    "-pix_fmt", "yuv420p",
                     "-c:v", "h264_nvenc", "-b:v", "0", "-f", "null", "-",
                 ],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=8,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=12,
             )
+            if probe.returncode != 0:
+                err_txt = (probe.stderr or "").strip().splitlines()
+                print(f"  [NVENC probe note] {' | '.join(err_txt[-3:])}")
             if probe.returncode == 0:
                 caps["encoder"] = "h264_nvenc"
                 caps["gpuLabel"] = f"{gpu_name} (NVENC GPU)"
@@ -285,16 +292,22 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
                 caps["nvencHasLookahead"] = "-rc-lookahead" in nv_help
 
                 # Live 1-frame smoke test for full NVIDIA T4 GPU overlay_cuda -> h264_nvenc
-                # Tests both direct RGBA overlay (FFmpeg 5.1+ BtbN) and YUVA420P fallback.
-                for base_fmt, ovl_fmt in (("nv12", "rgba"), ("yuv420p", "yuva420p"), ("nv12", "yuva420p")):
+                # Uses 320x240 (>= 145px T4 NVENC min width) and explicit cuda:0 device init.
+                last_cu_err = ""
+                for base_fmt, ovl_fmt in (
+                    ("nv12", "rgba"),
+                    ("yuv420p", "rgba"),
+                    ("yuv420p", "yuva420p"),
+                    ("nv12", "yuva420p"),
+                ):
                     try:
                         cu_probe = subprocess.run(
                             [
                                 ffmpeg_bin, "-hide_banner", "-loglevel", "error",
-                                "-init_hw_device", "cuda=cuda",
+                                "-init_hw_device", "cuda=cuda:0",
                                 "-filter_hw_device", "cuda",
-                                "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
-                                "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.1",
+                                "-f", "lavfi", "-i", "color=c=black:s=320x240:r=24:d=0.1",
+                                "-f", "lavfi", "-i", "color=c=red:s=320x240:r=24:d=0.1",
                                 "-filter_complex",
                                 f"[0:v]format={base_fmt},hwupload_cuda[b];"
                                 f"[1:v]format={ovl_fmt},hwupload_cuda[o];"
@@ -305,18 +318,24 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
                                 "-f", "null", "-",
                             ],
                             stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=8,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            timeout=12,
                         )
                         if cu_probe.returncode == 0:
                             caps["hasOverlayCuda"] = True
                             caps["overlayCudaBaseFmt"] = base_fmt
                             caps["overlayCudaOvlFmt"] = ovl_fmt
                             break
-                    except Exception:
+                        last_cu_err = (cu_probe.stderr or "").strip().splitlines()[-1:] if cu_probe.stderr else []
+                        last_cu_err = last_cu_err[0] if last_cu_err else ""
+                    except Exception as cu_exc:
+                        last_cu_err = str(cu_exc)
                         continue
-        except Exception:
-            pass
+                if not caps["hasOverlayCuda"] and last_cu_err:
+                    print(f"  [overlay_cuda probe note] {last_cu_err}")
+        except Exception as nv_exc:
+            print(f"  [NVENC probe exception] {nv_exc}")
     elif "h264_qsv" in encoders_txt and os.name == "nt":
         caps["encoder"] = "h264_qsv"
         caps["gpuLabel"] = "Intel QuickSync GPU"
@@ -2878,7 +2897,7 @@ def burn_manifest(
 
             cmd_loc = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning"]
             if cuda_frames:
-                cmd_loc.extend(["-init_hw_device", "cuda=cuda", "-filter_hw_device", "cuda"])
+                cmd_loc.extend(["-init_hw_device", "cuda=cuda:0", "-filter_hw_device", "cuda"])
             cmd_loc.extend([
                 *ff_inputs,
                 "-filter_complex_threads", str(min(4, max(2, os.cpu_count() or 2))),
@@ -3028,7 +3047,7 @@ def burn_manifest(
                 "broken": False,
                 "used_cuda_overlay": False,
             }
-            last_rep_holder = {"t": 0.0}
+            last_rep_holder = {"t": 0.0, "log_t": 0.0}
 
             def _on_flutter_frame(fidx: int, fw: int, fh: int, raw_bytes: bytes) -> None:
                 if proc_holder["proc"] is None:
@@ -3109,6 +3128,9 @@ def burn_manifest(
                 if now_t - last_rep_holder["t"] >= 1.1 or frac >= 0.999:
                     last_rep_holder["t"] = now_t
                     report(0.12 + frac * 0.80, f"{gpu_label} · {msg}")
+                if now_t - last_rep_holder["log_t"] >= 12.0 or frac >= 0.999:
+                    last_rep_holder["log_t"] = now_t
+                    print(f"  ▶ {msg}", flush=True)
 
             report(0.10, f"Starting {engine_label} WYSIWYG Engine on {gpu_label}...")
             try:
