@@ -73,8 +73,21 @@ ProgressCb = Optional[Callable[[float, str], None]]
 CancelCb = Optional[Callable[[], bool]]
 
 
-def detect_gpu_and_encoder(ffmpeg_bin: str = "ffmpeg") -> Tuple[str, str]:
-    """Returns (encoder_name, human_gpu_label), preferring NVIDIA NVENC on Colab T4."""
+_GPU_CAPS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
+    """
+    Probes GPU encoder & CUDA filter capabilities once per process and caches them:
+      - `encoder`, `gpuLabel`
+      - `nvencPresetMode` ('p' for p1..p7 or 'legacy' for slow/hq/fast)
+      - `nvencHasTuneHq`, `nvencHasSpatialAq`, `nvencHasTemporalAq`, `nvencHasLookahead`
+      - `hasOverlayCuda` (live 1-frame smoke test of `hwupload_cuda` + `overlay_cuda` -> `h264_nvenc`)
+    """
+    cached = _GPU_CAPS_CACHE.get(ffmpeg_bin)
+    if cached is not None:
+        return cached
+
     gpu_name = ""
     try:
         out = subprocess.check_output(
@@ -99,30 +112,87 @@ def detect_gpu_and_encoder(ffmpeg_bin: str = "ffmpeg") -> Tuple[str, str]:
     except Exception:
         pass
 
+    caps: Dict[str, Any] = {
+        "encoder": "libx264",
+        "gpuLabel": f"{gpu_name} (CPU x264)" if gpu_name else "Cloud CPU (x264)",
+        "nvencPresetMode": "p",
+        "nvencHasTuneHq": False,
+        "nvencHasSpatialAq": False,
+        "nvencHasTemporalAq": False,
+        "nvencHasLookahead": False,
+        "hasOverlayCuda": False,
+    }
+
     if gpu_name and "h264_nvenc" in encoders_txt:
         try:
             probe = subprocess.run(
                 [
                     ffmpeg_bin, "-hide_banner", "-loglevel", "error",
                     "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
-                    "-c:v", "h264_nvenc", "-f", "null", "-",
+                    "-c:v", "h264_nvenc", "-b:v", "0", "-f", "null", "-",
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=8,
             )
             if probe.returncode == 0:
-                return "h264_nvenc", f"{gpu_name} (NVENC GPU)"
+                caps["encoder"] = "h264_nvenc"
+                caps["gpuLabel"] = f"{gpu_name} (NVENC GPU)"
+                nv_help = ""
+                try:
+                    nv_help = subprocess.check_output(
+                        [ffmpeg_bin, "-hide_banner", "-h", "encoder=h264_nvenc"],
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=6,
+                    )
+                except Exception:
+                    nv_help = ""
+                caps["nvencPresetMode"] = "p" if (" p4 " in nv_help or "\tp4 " in nv_help or "p4 " in nv_help) else "legacy"
+                caps["nvencHasTuneHq"] = "-tune" in nv_help and "hq" in nv_help
+                caps["nvencHasSpatialAq"] = "-spatial-aq" in nv_help
+                caps["nvencHasTemporalAq"] = "-temporal-aq" in nv_help
+                caps["nvencHasLookahead"] = "-rc-lookahead" in nv_help
+
+                # Live 1-frame smoke test for full NVIDIA T4 GPU overlay_cuda -> h264_nvenc
+                try:
+                    cu_probe = subprocess.run(
+                        [
+                            ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                            "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                            "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.1",
+                            "-filter_complex",
+                            "[0:v]format=nv12,hwupload_cuda[b];[1:v]format=rgba,hwupload_cuda[o];"
+                            "[b][o]overlay_cuda=0:0:shortest=1[v]",
+                            "-map", "[v]",
+                            "-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "18", "-b:v", "0",
+                            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                            "-f", "null", "-",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=8,
+                    )
+                    caps["hasOverlayCuda"] = cu_probe.returncode == 0
+                except Exception:
+                    caps["hasOverlayCuda"] = False
         except Exception:
             pass
+    elif "h264_qsv" in encoders_txt and os.name == "nt":
+        caps["encoder"] = "h264_qsv"
+        caps["gpuLabel"] = "Intel QuickSync GPU"
+    elif "h264_amf" in encoders_txt and os.name == "nt":
+        caps["encoder"] = "h264_amf"
+        caps["gpuLabel"] = "AMD AMF GPU"
 
-    if "h264_qsv" in encoders_txt and os.name == "nt":
-        return "h264_qsv", "Intel QuickSync GPU"
-    if "h264_amf" in encoders_txt and os.name == "nt":
-        return "h264_amf", "AMD AMF GPU"
+    _GPU_CAPS_CACHE[ffmpeg_bin] = caps
+    return caps
 
-    label = f"{gpu_name} (CPU x264)" if gpu_name else "Cloud CPU (x264)"
-    return "libx264", label
+
+def detect_gpu_and_encoder(ffmpeg_bin: str = "ffmpeg") -> Tuple[str, str]:
+    """Returns (encoder_name, human_gpu_label), preferring NVIDIA NVENC on Colab T4."""
+    caps = detect_gpu_capabilities(ffmpeg_bin)
+    return str(caps["encoder"]), str(caps["gpuLabel"])
 
 
 def _argb_to_rgba(argb: Any, default: Tuple[int, int, int, int] = (255, 255, 255, 255)) -> Tuple[int, int, int, int]:
@@ -2005,6 +2075,107 @@ def _build_color_grade_filters(grade: Dict[str, Any]) -> List[str]:
     return filters
 
 
+def _bake_static_bg_photo(
+    src_path: str,
+    width: int,
+    height: int,
+    dim_opacity: float,
+    out_path: str,
+) -> str:
+    """
+    Pre-renders a static background photo ONCE to exact `width x height` PNG
+    with LANCZOS cover-crop + dim opacity baked in, eliminating 4,000+ redundant
+    per-frame CPU `scale` + `crop` + `eq` passes inside FFmpeg!
+    """
+    with Image.open(src_path) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        sw, sh = im.size
+        scale = max(width / float(max(1, sw)), height / float(max(1, sh)))
+        nw = max(width, int(round(sw * scale)))
+        nh = max(height, int(round(sh * scale)))
+        if (nw, nh) != (sw, sh):
+            im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+        left = max(0, (nw - width) // 2)
+        top = max(0, (nh - height) // 2)
+        im = im.crop((left, top, left + width, top + height))
+        if dim_opacity > 0.01:
+            dim = _clamp(dim_opacity, 0.0, 0.85)
+            # Matches Flutter `ColoredBox(color: Colors.black.withValues(alpha: dim))`
+            black = Image.new("RGB", (width, height), (0, 0, 0))
+            im = Image.blend(im, black, dim)
+        im.save(out_path, format="PNG", compress_level=1)
+    return out_path
+
+
+def _prepare_optimized_flutter_assets(
+    asset_paths: Dict[str, str],
+    image_asset_keys: List[str],
+    overlay_media_items: List[Any],
+    width: int,
+    height: int,
+    work_dir: str,
+) -> Dict[str, str]:
+    """
+    Downscales oversized 12MP–50MP camera photos ONCE with Pillow LANCZOS before
+    handing them to software Skia (`flutter_tester`), preserving full razor-sharp
+    1080p detail (with headroom for Ken Burns 1.25x zoom & normalized crops) while
+    preventing multi-megapixel per-frame CPU resampling bottlenecks!
+    """
+    opt_paths = dict(asset_paths)
+    max_bg_dim = max(2160, int(round(max(width, height) * 1.35)))
+    max_ovl_dim = max(1920, int(round(max(width, height) * 1.15)))
+
+    target_limits: Dict[str, int] = {}
+    for k in image_asset_keys or []:
+        ks = str(k).strip()
+        if ks:
+            target_limits[ks] = max(target_limits.get(ks, 0), max_bg_dim)
+    for m in overlay_media_items or []:
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("mediaType") or "image").lower() == "video":
+            continue
+        ks = str(m.get("assetKey") or "").strip()
+        if ks:
+            target_limits[ks] = max(target_limits.get(ks, 0), max_ovl_dim)
+
+    if not target_limits:
+        return opt_paths
+
+    opt_dir = os.path.join(work_dir, "opt_flutter_assets")
+    os.makedirs(opt_dir, exist_ok=True)
+
+    for k, max_dim in target_limits.items():
+        p = asset_paths.get(k, "")
+        if not p or not os.path.isfile(p):
+            continue
+        try:
+            with Image.open(p) as im:
+                im = ImageOps.exif_transpose(im)
+                sw, sh = im.size
+                longest = max(sw, sh)
+                if longest <= max_dim:
+                    continue
+                ratio = max_dim / float(longest)
+                nw = max(2, int(round(sw * ratio)))
+                nh = max(2, int(round(sh * ratio)))
+                has_alpha = im.mode in ("RGBA", "LA", "PA") or (
+                    im.mode == "P" and "transparency" in im.info
+                )
+                im = im.convert("RGBA" if has_alpha else "RGB")
+                im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+                ext = ".png" if has_alpha else ".jpg"
+                out_p = os.path.join(opt_dir, f"{k}{ext}")
+                if has_alpha:
+                    im.save(out_p, format="PNG", compress_level=1)
+                else:
+                    im.save(out_p, format="JPEG", quality=94, subsampling=0)
+                opt_paths[k] = out_p
+        except Exception:
+            pass
+    return opt_paths
+
+
 def _build_video_transform_filters(
     width: int,
     height: int,
@@ -2018,8 +2189,17 @@ def _build_video_transform_filters(
     flip_v: bool = False,
     speed: float = 1.0,
     dim_opacity: float = 0.0,
+    target_fps: Optional[int] = None,
 ) -> List[str]:
     vf: List[str] = []
+    # Apply speed & drop excess input frames (e.g. 60fps -> 24fps) BEFORE heavy
+    # crop/rotate/Lanczos scale/eq filters — saves ~2.5x CPU on 60fps videos!
+    spd = _clamp(float(speed or 1.0), 0.25, 4.0)
+    if abs(spd - 1.0) > 0.01:
+        vf.append(f"setpts=PTS/{spd:.5f}")
+    if target_fps is not None and target_fps > 0:
+        vf.append(f"fps={int(target_fps)}")
+
     cl = _clamp(crop_l, 0.0, 0.95)
     ct = _clamp(crop_t, 0.0, 0.95)
     cr = _clamp(crop_r, cl + 0.05, 1.0)
@@ -2045,14 +2225,10 @@ def _build_video_transform_filters(
     if flip_v:
         vf.append("vflip")
 
-    spd = _clamp(float(speed or 1.0), 0.25, 4.0)
-    if abs(spd - 1.0) > 0.01:
-        vf.append(f"setpts=PTS/{spd:.5f}")
-
     if str(fit_mode).lower() in ("cover", "fill", "crop"):
-        vf.append(f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}")
+        vf.append(f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}")
     else:
-        vf.append(f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black")
+        vf.append(f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black")
 
     if dim_opacity > 0.01:
         dim = _clamp(dim_opacity, 0.0, 0.85)
@@ -2103,7 +2279,9 @@ def burn_manifest(
     duration_sec = max(0.5, float(manifest.get("durationMs") or 0) / 1000.0)
     dim_opacity = float(manifest.get("dimOpacity") if manifest.get("dimOpacity") is not None else 0.30)
 
-    encoder, gpu_label = detect_gpu_and_encoder(ffmpeg_bin)
+    gpu_caps = detect_gpu_capabilities(ffmpeg_bin)
+    encoder = str(gpu_caps["encoder"])
+    gpu_label = str(gpu_caps["gpuLabel"])
     report(0.06, f"Initializing {gpu_label} ({width}x{height} @ {fps}fps)...")
     check_cancel()
 
@@ -2254,8 +2432,9 @@ def burn_manifest(
                             flip_v=bool(seg.get("flipV") if seg.get("flipV") is not None else seg.get("flipVertical", False)),
                             speed=spd,
                             dim_opacity=float(seg.get("dimOpacity") if seg.get("dimOpacity") is not None else dim_opacity),
+                            target_fps=fps,
                         )
-                        v_chain.append(f"fps={fps},trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS")
+                        v_chain.append(f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS")
                         lbl = f"bgv{idx_s}"
                         filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
                         seg_v_labels.append(f"[{lbl}]")
@@ -2318,8 +2497,9 @@ def burn_manifest(
                             flip_h=bool(clip.get("flipH") if clip.get("flipH") is not None else clip.get("flipHorizontal", False)),
                             flip_v=bool(clip.get("flipV") if clip.get("flipV") is not None else clip.get("flipVertical", False)),
                             speed=spd,
+                            target_fps=fps,
                         )
-                        v_chain.append(f"fps={fps},setpts=PTS-STARTPTS")
+                        v_chain.append("setpts=PTS-STARTPTS")
                         lbl = f"tlv{idx_c}"
                         filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
                         clip_v_labels.append(f"[{lbl}]")
@@ -2351,8 +2531,9 @@ def burn_manifest(
                         height=height,
                         fit_mode=fit_mode,
                         dim_opacity=dim_opacity if loop_bg else 0.0,
+                        target_fps=fps,
                     )
-                    v_chain.append(f"fps={fps},trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS")
+                    v_chain.append(f"trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS")
                     filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[vbase]")
                     if not loop_bg and not audio_path and _has_audio_stream(video_path, ffprobe_bin):
                         filter_parts_loc.append(f"[{ii}:a]atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[amain]")
@@ -2362,16 +2543,23 @@ def burn_manifest(
                     per_img = duration_sec / max(1, len(image_paths))
                     img_labels = []
                     for idx_i, ip in enumerate(image_paths):
-                        ii = add_in(["-loop", "1", "-t", f"{per_img:.3f}", "-i", ip])
-                        v_chain = _build_video_transform_filters(
-                            width=width,
-                            height=height,
-                            fit_mode="cover",
-                            dim_opacity=dim_opacity,
-                        )
-                        v_chain.append(f"fps={fps},setpts=PTS-STARTPTS")
-                        lbl = f"bgimg{idx_i}"
-                        filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
+                        baked_png = os.path.join(work_dir, f"bg_baked_{idx_i}.png")
+                        try:
+                            _bake_static_bg_photo(ip, width, height, dim_opacity, baked_png)
+                            ii = add_in(["-loop", "1", "-framerate", str(fps), "-t", f"{per_img:.3f}", "-i", baked_png])
+                            lbl = f"bgimg{idx_i}"
+                            filter_parts_loc.append(f"[{ii}:v]setsar=1,setpts=PTS-STARTPTS[{lbl}]")
+                        except Exception:
+                            ii = add_in(["-loop", "1", "-framerate", str(fps), "-t", f"{per_img:.3f}", "-i", ip])
+                            v_chain = _build_video_transform_filters(
+                                width=width,
+                                height=height,
+                                fit_mode="cover",
+                                dim_opacity=dim_opacity,
+                            )
+                            v_chain.append("setpts=PTS-STARTPTS")
+                            lbl = f"bgimg{idx_i}"
+                            filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
                         img_labels.append(f"[{lbl}]")
                     if len(img_labels) == 1:
                         filter_parts_loc.append(f"{img_labels[0]}trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]")
@@ -2527,6 +2715,7 @@ def burn_manifest(
             f_parts: List[str],
             a_labels: List[str],
             cur_v_label: str,
+            cuda_frames: bool = False,
         ) -> List[str]:
             has_audio_out = (not is_gif) and len(a_labels) > 0
             if has_audio_out:
@@ -2550,6 +2739,7 @@ def burn_manifest(
             cmd_loc = [
                 ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
                 *ff_inputs,
+                "-filter_complex_threads", str(min(4, max(2, os.cpu_count() or 2))),
                 "-filter_complex", ";".join(f_parts),
                 "-map", map_v,
             ]
@@ -2561,25 +2751,69 @@ def burn_manifest(
                 else:
                     cmd_loc.append("-an")
 
+                gop = str(max(24, fps * 2))
+                color_tags = [
+                    "-colorspace", "bt709",
+                    "-color_primaries", "bt709",
+                    "-color_trc", "bt709",
+                ]
+
                 if encoder == "h264_nvenc":
-                    cq = "19" if quality_mode == "ultra" else ("22" if quality_mode == "high" else "25")
+                    # CRITICAL: `-b:v 0` unlocks true constant-quality VBR!
+                    # Without `-b:v 0`, FFmpeg clamps h264_nvenc to its 2 Mbps default!
+                    if quality_mode == "ultra":
+                        cq, maxrate, bufsize = "16", "22M", "32M"
+                        preset = "p5" if gpu_caps.get("nvencPresetMode") == "p" else "slow"
+                    elif quality_mode == "high":
+                        cq, maxrate, bufsize = "18", "16M", "24M"
+                        preset = "p4" if gpu_caps.get("nvencPresetMode") == "p" else "hq"
+                    else:
+                        cq, maxrate, bufsize = "21", "9M", "14M"
+                        preset = "p3" if gpu_caps.get("nvencPresetMode") == "p" else "fast"
+
+                    nv_args = [
+                        "-c:v", "h264_nvenc",
+                        "-preset", preset,
+                        "-rc", "vbr",
+                        "-cq", cq,
+                        "-b:v", "0",
+                        "-maxrate", maxrate,
+                        "-bufsize", bufsize,
+                        "-profile:v", "high",
+                        "-g", gop,
+                    ]
+                    if gpu_caps.get("nvencHasTuneHq") and quality_mode in ("ultra", "high"):
+                        nv_args.extend(["-tune", "hq"])
+                    if gpu_caps.get("nvencHasSpatialAq"):
+                        nv_args.extend(["-spatial-aq", "1"])
+                    if gpu_caps.get("nvencHasTemporalAq"):
+                        nv_args.extend(["-temporal-aq", "1"])
+                    if gpu_caps.get("nvencHasLookahead") and quality_mode in ("ultra", "high"):
+                        nv_args.extend(["-rc-lookahead", "20"])
+                    if not cuda_frames:
+                        nv_args.extend(["-pix_fmt", "yuv420p"])
                     cmd_loc.extend([
-                        "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", cq,
-                        "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
+                        *nv_args,
+                        *color_tags,
+                        "-r", str(fps), "-t", f"{duration_sec:.3f}",
                         "-movflags", "+faststart", output_path,
                     ])
                 elif encoder in ("h264_qsv", "h264_amf"):
+                    br = "14M" if quality_mode == "ultra" else ("10M" if quality_mode == "high" else "6M")
                     cmd_loc.extend([
-                        "-c:v", encoder, "-b:v", "8M" if quality_mode == "ultra" else "5M",
-                        "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
+                        "-c:v", encoder, "-b:v", br, "-profile:v", "high", "-g", gop,
+                        "-pix_fmt", "yuv420p", *color_tags,
+                        "-r", str(fps), "-t", f"{duration_sec:.3f}",
                         "-movflags", "+faststart", output_path,
                     ])
                 else:
-                    crf = "18" if quality_mode == "ultra" else ("21" if quality_mode == "high" else "24")
-                    preset = "fast" if quality_mode == "ultra" else "veryfast"
+                    crf = "16" if quality_mode == "ultra" else ("18" if quality_mode == "high" else "21")
+                    preset = "fast" if quality_mode == "ultra" else ("faster" if quality_mode == "high" else "veryfast")
                     cmd_loc.extend([
                         "-c:v", "libx264", "-preset", preset, "-crf", crf,
-                        "-pix_fmt", "yuv420p", "-r", str(fps), "-t", f"{duration_sec:.3f}",
+                        "-profile:v", "high", "-g", gop,
+                        "-pix_fmt", "yuv420p", *color_tags,
+                        "-r", str(fps), "-t", f"{duration_sec:.3f}",
                         "-movflags", "+faststart", output_path,
                     ])
             return cmd_loc
@@ -2621,12 +2855,23 @@ def burn_manifest(
             web_manifest["renderBgPhotosInFlutter"] = render_bg_photos_in_flutter
             if "webRenderWidth" not in web_manifest:
                 short_side = min(width, height)
-                max_short = 1080 if quality_mode == "ultra" else 720
+                # Render crisp native 1080p for BOTH `high` & `ultra` (stops 720p upscale blur
+                # AND eliminates FFmpeg's slow per-frame CPU Lanczos upscale filter!).
+                max_short = 1080 if quality_mode in ("ultra", "high") else 720
                 if short_side > max_short:
                     web_w = max(160, int(round(width * (max_short / float(short_side)) / 2.0)) * 2)
                 else:
                     web_w = width
                 web_manifest["webRenderWidth"] = web_w
+
+            flutter_assets = _prepare_optimized_flutter_assets(
+                asset_paths=asset_paths,
+                image_asset_keys=list(manifest.get("imageAssetKeys") or []),
+                overlay_media_items=list(scene_spec.get("overlayMediaItems") or []),
+                width=width,
+                height=height,
+                work_dir=work_dir,
+            )
 
             ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
                 skip_video_base=render_bg_photos_in_flutter,
@@ -2634,7 +2879,13 @@ def burn_manifest(
             )
             pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
 
-            proc_holder: Dict[str, Any] = {"proc": None, "err_thread": None, "stderr": [], "broken": False}
+            proc_holder: Dict[str, Any] = {
+                "proc": None,
+                "err_thread": None,
+                "stderr": [],
+                "broken": False,
+                "used_cuda_overlay": False,
+            }
             last_rep_holder = {"t": 0.0}
 
             def _on_flutter_frame(fidx: int, fw: int, fh: int, raw_bytes: bytes) -> None:
@@ -2647,19 +2898,37 @@ def burn_manifest(
                         "-i", "pipe:0",
                     ]
                     f_parts_full = list(f_parts)
+                    use_cuda_ovl = (
+                        (not is_gif)
+                        and (not render_bg_photos_in_flutter)
+                        and (fw, fh) == (width, height)
+                        and encoder == "h264_nvenc"
+                        and bool(gpu_caps.get("hasOverlayCuda"))
+                    )
                     if render_bg_photos_in_flutter:
                         if (fw, fh) != (width, height):
                             f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos,setsar=1[vfinal]")
                         else:
                             f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
+                    elif use_cuda_ovl:
+                        f_parts_full.append(f"[{cur_v_base}]format=nv12,hwupload_cuda[vbase_cu]")
+                        f_parts_full.append(f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda[vovl_cu]")
+                        f_parts_full.append("[vbase_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
+                        proc_holder["used_cuda_overlay"] = True
                     else:
                         if (fw, fh) != (width, height):
                             f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos[vovl]")
-                            f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1[vfinal]")
+                            f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1:format=yuv420:eval=init[vfinal]")
                         else:
-                            f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1[vfinal]")
+                            f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1:format=yuv420:eval=init[vfinal]")
 
-                    cmd_fw = _finalize_ffmpeg_cmd(ff_in_full, f_parts_full, list(a_labels), "vfinal")
+                    cmd_fw = _finalize_ffmpeg_cmd(
+                        ff_in_full,
+                        f_parts_full,
+                        list(a_labels),
+                        "vfinal",
+                        cuda_frames=use_cuda_ovl,
+                    )
                     p_fw = subprocess.Popen(
                         cmd_fw,
                         stdin=subprocess.PIPE,
@@ -2702,7 +2971,7 @@ def burn_manifest(
                 if flutter_native_ready:
                     fw_stats = stream_flutter_native_frames(
                         manifest=web_manifest,
-                        asset_paths=asset_paths,
+                        asset_paths=flutter_assets,
                         on_frame=_on_flutter_frame,
                         on_progress=_on_flutter_progress,
                         is_cancelled=is_cancelled,
@@ -2711,7 +2980,7 @@ def burn_manifest(
                 else:
                     fw_stats = stream_flutter_web_frames(
                         manifest=web_manifest,
-                        asset_paths=asset_paths,
+                        asset_paths=flutter_assets,
                         on_frame=_on_flutter_frame,
                         on_progress=_on_flutter_progress,
                         is_cancelled=is_cancelled,
@@ -2734,6 +3003,20 @@ def burn_manifest(
 
                 size_bytes = os.path.getsize(output_path)
                 elapsed_sec = round(time.time() - t0, 1)
+                fw_stats["cudaOverlay"] = bool(proc_holder["used_cuda_overlay"])
+                fw_stats["outputResolution"] = f"{width}x{height}"
+                fw_stats["qualityMode"] = quality_mode
+                avg_fps = round(fw_stats.get("framesWritten", 0) / max(0.1, elapsed_sec), 1)
+                fw_stats["avgFps"] = avg_fps
+                print(
+                    f"  ⚡ Cloud Render Stats: {fw_stats.get('frameWidth', width)}x{fw_stats.get('frameHeight', height)} "
+                    f"({quality_mode.upper()}) · {encoder}"
+                    f"{' + CUDA overlay' if proc_holder['used_cuda_overlay'] else ''} · "
+                    f"Skia unique={fw_stats.get('framesRendered', 0)}, "
+                    f"cached={fw_stats.get('framesRepeated', 0)}, "
+                    f"empty={fw_stats.get('framesEmpty', 0)} · "
+                    f"{avg_fps} fps · {elapsed_sec}s · {size_bytes / (1024 * 1024):.1f} MB"
+                )
                 report(0.95, f"{engine_label} render finished in {elapsed_sec}s ({size_bytes / (1024 * 1024):.1f} MB)")
                 flutter_succeeded = True
                 return {

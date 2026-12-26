@@ -916,14 +916,22 @@ def _display_colab_ready_banner(gpu_label: str, mode_note: str, pairing_code: st
         except Exception:
             skia_ok = False
         renderer_label = (
-            "Flutter Native C++ Skia (100% Mobile Editor WYSIWYG Parity)"
+            "Flutter Native C++ Skia (True 1080p • Smart Frame Dedup • Mobile WYSIWYG Parity)"
             if skia_ok
             else "Pillow Fallback Engine"
         )
+        gpu_warning_html = ""
+        if "NVENC" not in gpu_label.upper():
+            gpu_warning_html = """
+            <div style="background:#451a03;border:1px solid #f59e0b;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12.5px;line-height:1.5;color:#fef3c7;">
+              ⚠️ <b>Colab is currently on CPU Runtime (Slow)!</b> For 4×–8× faster burning + NVENC hardware video encoding, go to top menu: <b>Runtime → Change runtime type → T4 GPU → Save</b>, then click ▶ Play again.
+            </div>
+            """
         html = f"""
         <div style="background:#0f172a;color:#f8fafc;padding:18px;border-radius:16px;
                     border:2px solid #10b981;max-width:580px;font-family:sans-serif;">
           <h3 style="margin:0 0 8px 0;color:#fbe35f;">🚀 Sinhala Studio Cloud GPU Burner Ready!</h3>
+          {gpu_warning_html}
           <div style="font-size:13px;color:#cbd5e1;margin-bottom:10px;">
             <b>Engine:</b> {gpu_label}{acct_html}<br/>
             <b>Renderer:</b> {renderer_label}<br/>
@@ -960,11 +968,12 @@ def _ensure_colab_native_skia_ready(
     bust = int(time.time())
 
     try:
-        fnr_dest = os.path.join(wdir, "flutter_native_renderer.py")
-        urllib.request.urlretrieve(
-            f"{repo_raw_base.rstrip('/')}/flutter_native_renderer.py?t={bust}",
-            fnr_dest,
-        )
+        for fname in ("flutter_native_renderer.py", "burner.py"):
+            dest = os.path.join(wdir, fname)
+            urllib.request.urlretrieve(
+                f"{repo_raw_base.rstrip('/')}/{fname}?t={bust}",
+                dest,
+            )
 
         if sys.platform.startswith("linux"):
             subprocess.run(

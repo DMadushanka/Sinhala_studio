@@ -15,12 +15,14 @@ Speed: ~12-20+ FPS (40x faster than Chrome CanvasKit WebGL!), ~1.5s startup,
 100% pixel-identical to the mobile editor panel!
 """
 
+import collections
 import gzip
 import hashlib
 import json
 import lzma
 import math
 import os
+import queue
 import shutil
 import socket
 import struct
@@ -47,6 +49,15 @@ _MSG_FRAME = 1
 _MSG_REPEAT = 2
 _MSG_DONE = 3
 _MSG_ERROR = 4
+_MSG_EMPTY = 5
+_MSG_CHECK_KEY = 6
+_MSG_FRAME_KEYED = 7
+
+_ACK_OK = b"\x00"
+_ACK_CANCEL = b"\x01"
+_ACK_CACHE_HIT = b"\x02"
+
+_KEY_CACHE_MAX_ENTRIES = 24
 
 ProgressCb = Optional[Callable[[float, str], None]]
 CancelCb = Optional[Callable[[], bool]]
@@ -369,13 +380,26 @@ def stream_flutter_native_frames(
 
     done_event = threading.Event()
     cond = threading.Condition()
+    write_q: "queue.Queue[Optional[Tuple[int, int, int, bytes]]]" = queue.Queue(maxsize=16)
+    t_stream_start = time.time()
+
+    fallback_out_w = int(manifest.get("webRenderWidth") or manifest.get("width") or 1080)
+    orig_w = max(1, int(manifest.get("width") or fallback_out_w))
+    orig_h = max(1, int(manifest.get("height") or 1920))
+    fallback_out_h = max(2, int(round(fallback_out_w * (orig_h / float(orig_w)))))
+
     state: Dict[str, Any] = {
         "frames_received": 0,
         "frames_repeated": 0,
+        "frames_empty": 0,
         "frames_written": 0,
         "next_to_write": 0,
         "pending_frames": {},
         "last_by_worker": {},
+        "key_cache": collections.OrderedDict(),  # key -> (fw, fh, raw_bytes)
+        "in_flight_keys": {},  # key -> owner_wid
+        "empty_buf": None,
+        "flush_active": False,
         "workers_done": set(),
         "frame_w": 0,
         "frame_h": 0,
@@ -383,26 +407,100 @@ def stream_flutter_native_frames(
         "error": None,
         "total_frames": expected_total,
     }
-    max_buffer_ahead = max(6, workers * 3)
+    max_buffer_ahead = max(12, workers * 6)
 
-    def _flush_ordered_locked() -> None:
-        while state["next_to_write"] in state["pending_frames"]:
-            fidx = state["next_to_write"]
-            fw, fh, data = state["pending_frames"].pop(fidx)
-            cond.release()
+    def _writer_loop() -> None:
+        while True:
+            item = write_q.get()
+            if item is None:
+                write_q.task_done()
+                break
+            fidx, fw, fh, data = item
             try:
                 on_frame(fidx, fw, fh, data)
+            except Exception as exc:
+                with cond:
+                    if state["error"] is None:
+                        state["error"] = f"FFmpeg pipe writer error: {exc}"
+                    done_event.set()
+                    cond.notify_all()
             finally:
-                cond.acquire()
-            state["next_to_write"] += 1
-            state["frames_written"] += 1
-            tot = state["total_frames"]
-            if on_progress and (fidx % 4 == 0 or fidx == tot - 1):
-                frac = (fidx + 1) / float(max(1, tot))
-                on_progress(frac, f"Flutter Skia Render: {int(frac * 100)}% ({fidx + 1}/{tot} frames)")
-        cond.notify_all()
+                write_q.task_done()
+
+    writer_thread = threading.Thread(target=_writer_loop, daemon=True)
+    writer_thread.start()
+
+    def _put_key_cache_locked(key_str: str, frame_tuple: Tuple[int, int, bytes]) -> None:
+        kc = state["key_cache"]
+        kc[key_str] = frame_tuple
+        kc.move_to_end(key_str)
+        while len(kc) > _KEY_CACHE_MAX_ENTRIES:
+            kc.popitem(last=False)
+
+    def _flush_ordered_locked(allow_fallback_dim: bool = False) -> None:
+        if state["flush_active"]:
+            return
+        state["flush_active"] = True
+        try:
+            while state["error"] is None:
+                nxt = state["next_to_write"]
+                if nxt not in state["pending_frames"]:
+                    break
+                entry = state["pending_frames"][nxt]
+                if entry is None:
+                    fw, fh = state["frame_w"], state["frame_h"]
+                    if fw <= 0 or fh <= 0:
+                        if not allow_fallback_dim:
+                            break
+                        fw, fh = fallback_out_w, fallback_out_h
+                        state["frame_w"] = fw
+                        state["frame_h"] = fh
+                    ebuf = state["empty_buf"]
+                    if ebuf is None or len(ebuf) != fw * fh * 4:
+                        ebuf = bytes(fw * fh * 4)
+                        state["empty_buf"] = ebuf
+                    entry = (fw, fh, ebuf)
+
+                state["pending_frames"].pop(nxt)
+                state["next_to_write"] = nxt + 1
+                state["frames_written"] += 1
+                fw, fh, data = entry
+                tot = state["total_frames"]
+                cond.notify_all()
+                cond.release()
+                try:
+                    while state["error"] is None:
+                        try:
+                            write_q.put((nxt, fw, fh, data), timeout=0.5)
+                            break
+                        except queue.Full:
+                            if done_event.is_set() and state["error"] is not None:
+                                break
+                            continue
+                    if on_progress and (nxt % 6 == 0 or nxt == tot - 1):
+                        frac = (nxt + 1) / float(max(1, tot))
+                        fps_now = (nxt + 1) / max(0.2, time.time() - t_stream_start)
+                        on_progress(
+                            frac,
+                            f"Flutter Skia Render: {int(frac * 100)}% ({nxt + 1}/{tot} · {fps_now:.1f} fps)",
+                        )
+                finally:
+                    cond.acquire()
+        finally:
+            state["flush_active"] = False
+            cond.notify_all()
+
+    def _wait_buffer_slot_locked(fidx: int) -> bool:
+        while (
+            fidx >= state["next_to_write"] + max_buffer_ahead
+            and not done_event.is_set()
+            and state["error"] is None
+        ):
+            cond.wait(timeout=0.5)
+        return (not done_event.is_set()) and (state["error"] is None)
 
     def _handle_client(conn: socket.socket) -> None:
+        client_wid: Optional[int] = None
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             while not done_event.is_set():
@@ -410,6 +508,7 @@ def stream_flutter_native_frames(
                 if not hdr:
                     break
                 magic, mtype, wid, fidx, fw, fh, blen = struct.unpack(">7I", hdr)
+                client_wid = wid
                 if magic != _MAGIC:
                     raise ValueError(f"Invalid TCP frame magic: {hex(magic)}")
                 payload = _recv_exact(conn, blen) if blen > 0 else b""
@@ -421,7 +520,7 @@ def stream_flutter_native_frames(
 
                 if is_cancelled and is_cancelled():
                     try:
-                        conn.sendall(b"\x01")
+                        conn.sendall(_ACK_CANCEL)
                     except Exception:
                         pass
                     done_event.set()
@@ -433,53 +532,128 @@ def stream_flutter_native_frames(
                     expected = fw * fh * 4
                     if fw <= 0 or fh <= 0 or len(payload) != expected:
                         raise ValueError(f"Bad frame {fw}x{fh} ({len(payload)} != {expected})")
+                    frame_tuple = (fw, fh, payload)
                     with cond:
-                        while (
-                            fidx >= state["next_to_write"] + max_buffer_ahead
-                            and not done_event.is_set()
-                            and state["error"] is None
-                        ):
-                            cond.wait(timeout=0.5)
-                        if done_event.is_set() or state["error"] is not None:
+                        if not _wait_buffer_slot_locked(fidx):
                             try:
-                                conn.sendall(b"\x01")
+                                conn.sendall(_ACK_CANCEL)
                             except Exception:
                                 pass
                             break
                         state["frame_w"] = fw
                         state["frame_h"] = fh
-                        state["last_by_worker"][wid] = (fw, fh, payload)
+                        state["last_by_worker"][wid] = frame_tuple
                         state["frames_received"] += 1
-                        state["pending_frames"][fidx] = (fw, fh, payload)
+                        state["pending_frames"][fidx] = frame_tuple
                         _flush_ordered_locked()
-                    conn.sendall(b"\x00")
+                    conn.sendall(_ACK_OK)
+
+                elif mtype == _MSG_FRAME_KEYED:
+                    if len(payload) < 2:
+                        raise ValueError("Truncated keyed frame payload")
+                    klen = struct.unpack(">H", payload[:2])[0]
+                    if len(payload) < 2 + klen:
+                        raise ValueError("Invalid key length in keyed frame")
+                    key_str = payload[2 : 2 + klen].decode("utf-8", errors="replace")
+                    raw_rgba = payload[2 + klen :]
+                    expected = fw * fh * 4
+                    if fw <= 0 or fh <= 0 or len(raw_rgba) != expected:
+                        raise ValueError(f"Bad keyed frame {fw}x{fh} ({len(raw_rgba)} != {expected})")
+                    frame_tuple = (fw, fh, raw_rgba)
+                    with cond:
+                        state["frame_w"] = fw
+                        state["frame_h"] = fh
+                        _put_key_cache_locked(key_str, frame_tuple)
+                        state["in_flight_keys"].pop(key_str, None)
+                        # Wake any sibling worker waiting on this exact key BEFORE waiting on buffer slot!
+                        cond.notify_all()
+                        if not _wait_buffer_slot_locked(fidx):
+                            try:
+                                conn.sendall(_ACK_CANCEL)
+                            except Exception:
+                                pass
+                            break
+                        state["last_by_worker"][wid] = frame_tuple
+                        state["frames_received"] += 1
+                        state["pending_frames"][fidx] = frame_tuple
+                        _flush_ordered_locked()
+                    conn.sendall(_ACK_OK)
+
+                elif mtype == _MSG_CHECK_KEY:
+                    key_str = (payload or b"").decode("utf-8", errors="replace")
+                    with cond:
+                        # Wait briefly if a sibling worker is currently rendering this exact stateKey
+                        wait_deadline = time.time() + 20.0
+                        while (
+                            key_str not in state["key_cache"]
+                            and key_str in state["in_flight_keys"]
+                            and state["in_flight_keys"].get(key_str) != wid
+                            and not done_event.is_set()
+                            and state["error"] is None
+                            and time.time() < wait_deadline
+                        ):
+                            cond.wait(timeout=0.25)
+
+                        if done_event.is_set() or state["error"] is not None:
+                            try:
+                                conn.sendall(_ACK_CANCEL)
+                            except Exception:
+                                pass
+                            break
+
+                        cached = state["key_cache"].get(key_str)
+                        if cached is not None:
+                            state["key_cache"].move_to_end(key_str)
+                            if not _wait_buffer_slot_locked(fidx):
+                                try:
+                                    conn.sendall(_ACK_CANCEL)
+                                except Exception:
+                                    pass
+                                break
+                            state["last_by_worker"][wid] = cached
+                            state["frames_repeated"] += 1
+                            state["pending_frames"][fidx] = cached
+                            _flush_ordered_locked()
+                            reply = _ACK_CACHE_HIT
+                        else:
+                            # Claim this stateKey so sibling workers wait instead of duplicating Skia work
+                            state["in_flight_keys"][key_str] = wid
+                            reply = _ACK_OK
+                    conn.sendall(reply)
 
                 elif mtype == _MSG_REPEAT:
                     with cond:
                         prev_t = state["last_by_worker"].get(wid)
                         if prev_t is None:
                             raise ValueError(f"Repeat before frame 0 from worker {wid}")
-                        while (
-                            fidx >= state["next_to_write"] + max_buffer_ahead
-                            and not done_event.is_set()
-                            and state["error"] is None
-                        ):
-                            cond.wait(timeout=0.5)
-                        if done_event.is_set() or state["error"] is not None:
+                        if not _wait_buffer_slot_locked(fidx):
                             try:
-                                conn.sendall(b"\x01")
+                                conn.sendall(_ACK_CANCEL)
                             except Exception:
                                 pass
                             break
                         state["frames_repeated"] += 1
                         state["pending_frames"][fidx] = prev_t
                         _flush_ordered_locked()
-                    conn.sendall(b"\x00")
+                    conn.sendall(_ACK_OK)
+
+                elif mtype == _MSG_EMPTY:
+                    with cond:
+                        if not _wait_buffer_slot_locked(fidx):
+                            try:
+                                conn.sendall(_ACK_CANCEL)
+                            except Exception:
+                                pass
+                            break
+                        state["frames_empty"] += 1
+                        state["pending_frames"][fidx] = None
+                        _flush_ordered_locked()
+                    conn.sendall(_ACK_OK)
 
                 elif mtype == _MSG_DONE:
                     with cond:
                         state["workers_done"].add(wid)
-                        _flush_ordered_locked()
+                        _flush_ordered_locked(allow_fallback_dim=(len(state["workers_done"]) >= workers))
                         all_done = len(state["workers_done"]) >= workers
                         cond.notify_all()
                     if all_done:
@@ -501,6 +675,13 @@ def stream_flutter_native_frames(
                     cond.notify_all()
                 done_event.set()
         finally:
+            if client_wid is not None:
+                with cond:
+                    stale = [k for k, owner in state["in_flight_keys"].items() if owner == client_wid]
+                    for k in stale:
+                        state["in_flight_keys"].pop(k, None)
+                    if stale:
+                        cond.notify_all()
             try:
                 conn.close()
             except Exception:
@@ -572,7 +753,11 @@ def stream_flutter_native_frames(
                 raise RuntimeError("Job cancelled by user.")
             with cond:
                 last_act = state["last_activity"]
-                got_any = state["frames_received"] > 0
+                got_any = (
+                    state["frames_received"] > 0
+                    or state["frames_empty"] > 0
+                    or state["frames_repeated"] > 0
+                )
                 err_msg = state["error"]
                 done_cnt = len(state["workers_done"])
             if err_msg:
@@ -591,7 +776,18 @@ def stream_flutter_native_frames(
             done_event.wait(0.15)
 
         with cond:
-            _flush_ordered_locked()
+            while state["flush_active"]:
+                cond.wait(timeout=0.25)
+            _flush_ordered_locked(allow_fallback_dim=True)
+            err_before_join = state["error"]
+        if err_before_join:
+            raise RuntimeError(err_before_join)
+
+        # Drain async FFmpeg pipe writer thread cleanly before returning!
+        write_q.put(None)
+        writer_thread.join(timeout=60.0)
+
+        with cond:
             if state["error"]:
                 raise RuntimeError(state["error"])
             if state["frames_written"] <= 0:
@@ -601,6 +797,7 @@ def stream_flutter_native_frames(
                 "frameHeight": state["frame_h"],
                 "framesRendered": state["frames_received"],
                 "framesRepeated": state["frames_repeated"],
+                "framesEmpty": state["frames_empty"],
                 "framesWritten": state["frames_written"],
                 "workers": workers,
                 "backend": "native_skia_cpp",
@@ -609,6 +806,21 @@ def stream_flutter_native_frames(
         done_event.set()
         with cond:
             cond.notify_all()
+        try:
+            # Ensure writer thread exits cleanly even on exception/cancel
+            while not write_q.empty():
+                try:
+                    write_q.get_nowait()
+                    write_q.task_done()
+                except queue.Empty:
+                    break
+            try:
+                write_q.put_nowait(None)
+            except queue.Full:
+                pass
+            writer_thread.join(timeout=3.0)
+        except Exception:
+            pass
         try:
             srv.close()
         except Exception:
