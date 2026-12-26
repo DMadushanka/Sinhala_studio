@@ -251,6 +251,7 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
         "hasOverlayCuda": False,
         "overlayCudaBaseFmt": "nv12",
         "overlayCudaOvlFmt": "rgba",
+        "hasScaleCudaRgba": False,
     }
 
     if gpu_name and "h264_nvenc" in encoders_txt:
@@ -334,6 +335,30 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
                         continue
                 if not caps["hasOverlayCuda"] and last_cu_err:
                     print(f"  [overlay_cuda probe note] {last_cu_err}")
+
+                # Live 1-frame smoke test for GPU RGBA -> NV12 colorspace conversion (`scale_cuda=format=nv12`)
+                # Used when Flutter renders full opaque BG+Overlay frames to avoid CPU swscale on 2 vCPUs!
+                try:
+                    sc_probe = subprocess.run(
+                        [
+                            ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                            "-init_hw_device", "cuda=cuda:0",
+                            "-filter_hw_device", "cuda",
+                            "-f", "lavfi", "-i", "color=c=black:s=320x240:r=24:d=0.1",
+                            "-filter_complex",
+                            "[0:v]format=rgba,hwupload_cuda,scale_cuda=320:240:format=nv12,setsar=1[v]",
+                            "-map", "[v]",
+                            "-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "20", "-b:v", "0",
+                            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                            "-f", "null", "-",
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=12,
+                    )
+                    caps["hasScaleCudaRgba"] = sc_probe.returncode == 0
+                except Exception:
+                    caps["hasScaleCudaRgba"] = False
         except Exception as nv_exc:
             print(f"  [NVENC probe exception] {nv_exc}")
     elif "h264_qsv" in encoders_txt and os.name == "nt":
@@ -467,6 +492,42 @@ def _atempo_chain(speed: float) -> str:
         s /= 0.5
     parts.append(f"atempo={s:.4f}")
     return ",".join(parts)
+
+
+def _build_audio_fx_filters(fx: Any, total_dur_sec: float = 0.0, include_volume: bool = True) -> List[str]:
+    """Translates Sinhala Studio Mobile's `AudioFxSettings` JSON into FFmpeg audio filters."""
+    if not isinstance(fx, dict):
+        return []
+    chain: List[str] = []
+    spd = _clamp(float(fx.get("speed") if fx.get("speed") is not None else 1.0), 0.5, 2.0)
+    if abs(spd - 1.0) > 0.01:
+        chain.append(_atempo_chain(spd))
+    bass = _clamp(float(fx.get("bassBoost") or 0.0), 0.0, 1.0)
+    if bass > 0.02:
+        chain.append(f"bass=g={bass * 9.0:.2f}:f=110:w=0.6")
+    treble = _clamp(float(fx.get("treble") or 0.0), -1.0, 1.0)
+    if abs(treble) > 0.02:
+        chain.append(f"treble=g={treble * 8.0:.2f}:f=5500:w=0.6")
+    clarity = _clamp(float(fx.get("vocalClarity") or 0.0), 0.0, 1.0)
+    if clarity > 0.02:
+        chain.append(f"equalizer=f=2800:t=q:w=1.2:g={clarity * 6.0:.2f}")
+    echo_amt = _clamp(float(fx.get("echo") or 0.0), 0.0, 1.0)
+    if echo_amt > 0.04:
+        decay = _clamp(0.2 + echo_amt * 0.45, 0.15, 0.7)
+        chain.append(f"aecho=0.8:0.88:220:{decay:.2f}")
+    if bool(fx.get("normalizeLoudness", False)):
+        chain.append("dynaudnorm=f=150:g=15")
+    if include_volume:
+        vol = _clamp(float(fx.get("volume") if fx.get("volume") is not None else 1.0), 0.0, 2.5)
+        if abs(vol - 1.0) > 0.01:
+            chain.append(f"volume={vol:.3f}")
+    fade_in = float(fx.get("fadeInSeconds") or 0.0)
+    fade_out = float(fx.get("fadeOutSeconds") or 0.0)
+    if fade_in > 0.04:
+        chain.append(f"afade=t=in:st=0:d={fade_in:.3f}")
+    if fade_out > 0.04 and total_dur_sec > fade_out + 0.05:
+        chain.append(f"afade=t=out:st={max(0.0, total_dur_sec - fade_out):.3f}:d={fade_out:.3f}")
+    return chain
 
 
 def _find_fallback_sinhala_font() -> Optional[str]:
@@ -2543,6 +2604,152 @@ def burn_manifest(
                 input_idx_loc += 1
                 return idx
 
+            def _append_primary_audio_stream(audio_in_idx: int, out_label: str = "aprim") -> None:
+                """
+                Applies ALL Sinhala Studio Mobile Audio Studio edits to the primary audio track:
+                  - CapCut/Canva split, delete, ripple-delete, trim & move (`mainAudioTimelineEdited` + `mainAudioSegments`)
+                  - Non-ripple cut/mute & per-segment volume overrides
+                  - Auto-ducking during active voiceover clips (`autoDuckMainAudio`, `duckLevel`)
+                  - Full `mainAudioFx` DSP chain (mute, volume, bass, treble, vocal clarity, echo, fades, normalize)
+                Uses sample-accurate `atrim` on a single decoded stream so `.opus`/`.mp3` splits never drift!
+                """
+                main_fx = audio_mix_spec.get("mainAudioFx") if isinstance(audio_mix_spec.get("mainAudioFx"), dict) else {}
+                if bool(main_fx.get("isMuted", False)):
+                    return
+                main_vol = _clamp(float(main_fx.get("volume") if main_fx.get("volume") is not None else 1.0), 0.0, 2.5)
+                if main_vol <= 0.001:
+                    return
+
+                raw_segs = audio_mix_spec.get("mainAudioSegments") or []
+                parsed_segs: List[Dict[str, Any]] = []
+                for s in raw_segs:
+                    if not isinstance(s, dict):
+                        continue
+                    src_s = max(0.0, float(s.get("startSeconds") or 0.0))
+                    src_e = max(src_s, float(s.get("endSeconds") or 0.0))
+                    tl_s = float(s["timelineStartSeconds"]) if s.get("timelineStartSeconds") is not None else src_s
+                    parsed_segs.append({
+                        "start": src_s,
+                        "end": src_e,
+                        "tl_start": max(0.0, tl_s),
+                        "is_cut": bool(s.get("isCut", False)),
+                        "is_deleted": bool(s.get("isDeleted", False)),
+                        "vol": _clamp(float(s.get("volume") if s.get("volume") is not None else 1.0), 0.0, 2.5),
+                    })
+
+                timeline_edited = bool(audio_mix_spec.get("mainAudioTimelineEdited", False))
+                if not timeline_edited and parsed_segs:
+                    # Also detect implicit timeline edits (shifted timelineStartSeconds)
+                    if any(abs(seg["tl_start"] - seg["start"]) > 0.02 for seg in parsed_segs):
+                        timeline_edited = True
+
+                # Collect active voiceover intervals for Auto-Ducking
+                duck_intervals: List[Tuple[float, float]] = []
+                auto_duck = bool(audio_mix_spec.get("autoDuckMainAudio", True))
+                duck_lvl = _clamp(float(audio_mix_spec.get("duckLevel") if audio_mix_spec.get("duckLevel") is not None else 0.30), 0.10, 0.85)
+                if auto_duck:
+                    for ac in audio_mix_spec.get("clips") or []:
+                        if not isinstance(ac, dict) or not bool(ac.get("isVisible", True)):
+                            continue
+                        if not bool(ac.get("isVoiceover", True)):
+                            continue
+                        cfx = ac.get("fx") if isinstance(ac.get("fx"), dict) else {}
+                        if bool(cfx.get("isMuted", False)):
+                            continue
+                        ap = asset_paths.get(str(ac.get("assetKey") or ""), "")
+                        if not ap or not os.path.exists(ap):
+                            continue
+                        ts = max(0.0, float(ac.get("timelineStartSeconds") or 0.0))
+                        tr_s = max(0.0, float(ac.get("trimStartSeconds") or 0.0))
+                        tr_e = float(ac.get("trimEndSeconds") or 0.0)
+                        src_d = float(ac.get("sourceDurationSeconds") or 0.0)
+                        dur_c = max(0.05, (tr_e - tr_s) if tr_e > tr_s else (src_d - tr_s if src_d > tr_s else 1.0))
+                        duck_intervals.append((ts, ts + dur_c))
+
+                if timeline_edited:
+                    active_parts = [
+                        seg for seg in parsed_segs
+                        if (not seg["is_deleted"]) and (not seg["is_cut"]) and seg["vol"] > 0.001 and (seg["end"] - seg["start"]) > 0.01
+                    ]
+                    active_parts.sort(key=lambda seg: seg["tl_start"])
+                    if not active_parts:
+                        print("  🔇 Primary audio: all split parts deleted/muted.")
+                        return
+
+                    print(f"  ✂️ Applying Audio Studio Split/Delete: {len(active_parts)} active part(s) (edited timeline)")
+                    if len(active_parts) == 1:
+                        seg = active_parts[0]
+                        seg_dur = seg["end"] - seg["start"]
+                        tl_ms = int(round(seg["tl_start"] * 1000))
+                        chain = [
+                            f"atrim=start={seg['start']:.4f}:end={seg['end']:.4f}",
+                            "asetpts=PTS-STARTPTS",
+                        ]
+                        if seg_dur > 0.02:
+                            chain.append("afade=t=in:st=0:d=0.006")
+                            chain.append(f"afade=t=out:st={max(0.0, seg_dur - 0.006):.4f}:d=0.006")
+                        if abs(seg["vol"] - 1.0) > 0.01:
+                            chain.append(f"volume={seg['vol']:.3f}")
+                        if tl_ms > 0:
+                            chain.append(f"adelay={tl_ms}:all=1")
+                        chain.extend(_build_audio_fx_filters(main_fx, duration_sec, include_volume=True))
+                        for ds, de in duck_intervals:
+                            chain.append(f"volume=enable='between(t,{ds:.3f},{de:.3f})':volume={duck_lvl:.3f}")
+                        chain.append(f"atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS")
+                        filter_parts_loc.append(f"[{audio_in_idx}:a]{','.join(chain)}[{out_label}]")
+                        audio_labels_loc.append(f"[{out_label}]")
+                    else:
+                        split_labels = [f"{out_label}_s{k}" for k in range(len(active_parts))]
+                        filter_parts_loc.append(
+                            f"[{audio_in_idx}:a]asplit={len(active_parts)}" + "".join(f"[{lb}]" for lb in split_labels)
+                        )
+                        part_out_labels = []
+                        for k, seg in enumerate(active_parts):
+                            seg_dur = seg["end"] - seg["start"]
+                            tl_ms = int(round(seg["tl_start"] * 1000))
+                            pchain = [
+                                f"atrim=start={seg['start']:.4f}:end={seg['end']:.4f}",
+                                "asetpts=PTS-STARTPTS",
+                            ]
+                            if seg_dur > 0.02:
+                                pchain.append("afade=t=in:st=0:d=0.006")
+                                pchain.append(f"afade=t=out:st={max(0.0, seg_dur - 0.006):.4f}:d=0.006")
+                            if abs(seg["vol"] - 1.0) > 0.01:
+                                pchain.append(f"volume={seg['vol']:.3f}")
+                            if tl_ms > 0:
+                                pchain.append(f"adelay={tl_ms}:all=1")
+                            plbl = f"{out_label}_p{k}"
+                            filter_parts_loc.append(f"[{split_labels[k]}]{','.join(pchain)}[{plbl}]")
+                            part_out_labels.append(f"[{plbl}]")
+
+                        post_chain = _build_audio_fx_filters(main_fx, duration_sec, include_volume=True)
+                        for ds, de in duck_intervals:
+                            post_chain.append(f"volume=enable='between(t,{ds:.3f},{de:.3f})':volume={duck_lvl:.3f}")
+                        post_chain.append(f"atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS")
+                        filter_parts_loc.append(
+                            f"{''.join(part_out_labels)}amix=inputs={len(part_out_labels)}:duration=longest:"
+                            f"dropout_transition=0:normalize=0,{','.join(post_chain)}[{out_label}]"
+                        )
+                        audio_labels_loc.append(f"[{out_label}]")
+                else:
+                    chain = [f"atrim=duration={duration_sec:.3f}", "asetpts=PTS-STARTPTS"]
+                    cut_cnt = 0
+                    for seg in parsed_segs:
+                        if seg["end"] <= seg["start"] + 0.005:
+                            continue
+                        if seg["is_cut"] or seg["is_deleted"] or seg["vol"] <= 0.001:
+                            chain.append(f"volume=enable='between(t,{seg['start']:.4f},{seg['end']:.4f})':volume=0")
+                            cut_cnt += 1
+                        elif abs(seg["vol"] - 1.0) > 0.01:
+                            chain.append(f"volume=enable='between(t,{seg['start']:.4f},{seg['end']:.4f})':volume={seg['vol']:.3f}")
+                    if cut_cnt > 0:
+                        print(f"  ✂️ Applying Audio Studio Muted Cuts: {cut_cnt} muted section(s)")
+                    chain.extend(_build_audio_fx_filters(main_fx, duration_sec, include_volume=True))
+                    for ds, de in duck_intervals:
+                        chain.append(f"volume=enable='between(t,{ds:.3f},{de:.3f})':volume={duck_lvl:.3f}")
+                    filter_parts_loc.append(f"[{audio_in_idx}:a]{','.join(chain)}[{out_label}]")
+                    audio_labels_loc.append(f"[{out_label}]")
+
             # --------------------------------------------------------------
             # 1. Build Base Video Stream -> [vbase] (skipped when Flutter renders full opaque photo frame)
             # --------------------------------------------------------------
@@ -2695,8 +2902,7 @@ def burn_manifest(
                     v_chain.append(f"trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS")
                     filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[vbase]")
                     if not loop_bg and not audio_path and _has_audio_stream(video_path, ffprobe_bin):
-                        filter_parts_loc.append(f"[{ii}:a]atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[amain]")
-                        audio_labels_loc.append("[amain]")
+                        _append_primary_audio_stream(ii, "amain")
 
                 elif image_paths and not render_bg_in_overlay:
                     per_img = duration_sec / max(1, len(image_paths))
@@ -2823,12 +3029,11 @@ def burn_manifest(
                         audio_labels_loc.append(f"[{albl}]")
 
             # --------------------------------------------------------------
-            # 4. Primary Audio & Audio Studio Extra Tracks
+            # 4. Primary Audio (with full Split/Delete/Trim/FX!) & Audio Studio Extra Tracks
             # --------------------------------------------------------------
             if audio_path and os.path.exists(audio_path):
                 ii = add_in(["-i", audio_path])
-                filter_parts_loc.append(f"[{ii}:a]atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS[aprim]")
-                audio_labels_loc.append("[aprim]")
+                _append_primary_audio_stream(ii, "aprim")
 
             for idx_ac, aclip in enumerate(audio_mix_spec.get("clips") or []):
                 if not isinstance(aclip, dict) or not bool(aclip.get("isVisible", True)):
@@ -2842,27 +3047,22 @@ def burn_manifest(
                 trim_s = max(0.0, float(aclip.get("trimStartSeconds") or 0.0))
                 trim_e = float(aclip.get("trimEndSeconds") or 0.0)
                 tl_start_ms = max(0, int(round(float(aclip.get("timelineStartSeconds") or 0.0) * 1000)))
-                vol = _clamp(float(fx.get("volume") if fx.get("volume") is not None else 1.0), 0.0, 2.5)
                 spd = _clamp(float(fx.get("speed") if fx.get("speed") is not None else 1.0), 0.5, 2.0)
 
-                in_args = []
-                if trim_s > 0.01:
-                    in_args.extend(["-ss", f"{trim_s:.3f}"])
-                if trim_e > trim_s:
-                    in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
-                in_args.extend(["-i", ap])
-                ii = add_in(in_args)
-
-                a_chain = ["asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
-                fade_in = float(fx.get("fadeInSeconds") or 0.0)
-                fade_out = float(fx.get("fadeOutSeconds") or 0.0)
-                if fade_in > 0.05:
-                    a_chain.append(f"afade=t=in:st=0:d={fade_in:.2f}")
-                if fade_out > 0.05 and trim_e > trim_s:
-                    out_st = max(0.0, ((trim_e - trim_s) / spd) - fade_out)
-                    a_chain.append(f"afade=t=out:st={out_st:.2f}:d={fade_out:.2f}")
+                ii = add_in(["-i", ap])
+                a_chain: List[str] = []
+                if trim_e > trim_s + 0.01:
+                    a_chain.append(f"atrim=start={trim_s:.4f}:end={trim_e:.4f}")
+                    clip_dur = (trim_e - trim_s) / spd
+                elif trim_s > 0.01:
+                    a_chain.append(f"atrim=start={trim_s:.4f}")
+                    clip_dur = max(0.2, float(aclip.get("sourceDurationSeconds") or 0.0) - trim_s) / spd
+                else:
+                    clip_dur = max(0.2, float(aclip.get("sourceDurationSeconds") or 0.0)) / spd
+                a_chain.append("asetpts=PTS-STARTPTS")
+                a_chain.extend(_build_audio_fx_filters(fx, clip_dur, include_volume=True))
                 if tl_start_ms > 0:
-                    a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
+                    a_chain.append(f"adelay={tl_start_ms}:all=1")
                 albl = f"asclip{idx_ac}"
                 filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
                 audio_labels_loc.append(f"[{albl}]")
@@ -2926,10 +3126,10 @@ def burn_manifest(
                         cq, maxrate, bufsize = "16", "22M", "32M"
                         preset = "p5" if gpu_caps.get("nvencPresetMode") == "p" else "slow"
                     elif quality_mode == "high":
-                        cq, maxrate, bufsize = "18", "16M", "24M"
+                        cq, maxrate, bufsize = "20", "12M", "18M"
                         preset = "p4" if gpu_caps.get("nvencPresetMode") == "p" else "hq"
                     else:
-                        cq, maxrate, bufsize = "21", "9M", "14M"
+                        cq, maxrate, bufsize = "22", "8M", "12M"
                         preset = "p3" if gpu_caps.get("nvencPresetMode") == "p" else "fast"
 
                     nv_args = [
@@ -3059,6 +3259,12 @@ def burn_manifest(
                         "-i", "pipe:0",
                     ]
                     f_parts_full = list(f_parts)
+                    use_cuda_scale_direct = (
+                        (not is_gif)
+                        and render_bg_photos_in_flutter
+                        and encoder == "h264_nvenc"
+                        and bool(gpu_caps.get("hasScaleCudaRgba"))
+                    )
                     use_cuda_ovl = (
                         (not is_gif)
                         and (not render_bg_photos_in_flutter)
@@ -3067,7 +3273,13 @@ def burn_manifest(
                         and bool(gpu_caps.get("hasOverlayCuda"))
                     )
                     if render_bg_photos_in_flutter:
-                        if (fw, fh) != (width, height):
+                        if use_cuda_scale_direct:
+                            f_parts_full.append(
+                                f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda,"
+                                f"scale_cuda={width}:{height}:format=nv12,setsar=1[vfinal]"
+                            )
+                            proc_holder["used_cuda_overlay"] = True
+                        elif (fw, fh) != (width, height):
                             f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos,setsar=1[vfinal]")
                         else:
                             f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
@@ -3090,7 +3302,7 @@ def burn_manifest(
                         f_parts_full,
                         list(a_labels),
                         "vfinal",
-                        cuda_frames=use_cuda_ovl,
+                        cuda_frames=(use_cuda_ovl or use_cuda_scale_direct),
                     )
                     p_fw = subprocess.Popen(
                         cmd_fw,

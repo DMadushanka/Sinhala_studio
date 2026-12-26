@@ -545,9 +545,12 @@ int main(int argc, char** argv) {
   custom_runners.struct_size = sizeof(FlutterCustomTaskRunners);
   custom_runners.platform_task_runner = &platform_tr;
 
-  // Engine switches: disable VM service & Impeller (Skia OpenGL ES on T4 is rock-solid!)
+  // Engine switches: disable Dart debug assertions, VM service, and Impeller
+  // (eliminates millions of per-frame Flutter widget debug asserts on 2-vCPU Colab!).
   const char* engine_argv[] = {
       argv[0],
+      "--disable-dart-asserts",
+      "--disable-vm-service",
       "--disable-service-auth-codes",
       "--enable-impeller=false",
   };

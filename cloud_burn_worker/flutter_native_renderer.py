@@ -569,25 +569,32 @@ def is_flutter_native_renderer_available(worker_dir: Optional[str] = None) -> bo
     return bool(bin_p and icu_p)
 
 
-def _default_worker_count(total_frames: int) -> int:
+def _default_worker_count(total_frames: int, use_gpu_embedder: bool = False) -> int:
     env_w = os.environ.get("SINHALA_NATIVE_WORKERS", "").strip()
     if env_w.isdigit():
         return max(1, min(6, int(env_w)))
     if total_frames < 12:
         return 1
     cpus = os.cpu_count() or 2
-    # On 2-vCPU Colab, 2 workers maxes out CPU cleanly; on 4-8+ core machines, 4 workers flies!
+    if use_gpu_embedder:
+        # On Tesla T4 (16 GB VRAM, 2 vCPUs), 3 workers overlaps Dart layout,
+        # GPU raster, and readback cleanly without exhausting CPU!
+        return min(4, max(3, cpus))
+    # On 2-vCPU Colab CPU fallback, 2 workers maxes out CPU cleanly.
     return min(4, max(2, cpus if cpus <= 4 else cpus // 2))
 
 
-def _recv_exact(conn: socket.socket, n: int) -> Optional[bytes]:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
-        if not chunk:
+def _recv_exact(conn: socket.socket, n: int) -> Optional[bytearray]:
+    """Zero-reallocation exact TCP receive using memoryview + recv_into (no 8.3 MB copy!)."""
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        r = conn.recv_into(mv[got:], n - got)
+        if r == 0:
             return None
-        buf.extend(chunk)
-    return bytes(buf)
+        got += r
+    return buf
 
 
 def stream_flutter_native_frames(
@@ -645,7 +652,15 @@ def stream_flutter_native_frames(
     dur_sec = max(0.2, float(manifest.get("durationMs") or 5000.0) / 1000.0)
     expected_total = max(1, int(math.ceil(dur_sec * fps)))
 
-    workers = max(1, min(6, int(num_workers) if num_workers else _default_worker_count(expected_total)))
+    workers = max(
+        1,
+        min(
+            6,
+            int(num_workers)
+            if num_workers
+            else _default_worker_count(expected_total, use_gpu_embedder=use_gpu_embedder),
+        ),
+    )
     workers = min(workers, expected_total)
 
     work_tmp = tempfile.mkdtemp(prefix="ss_native_skia_")
@@ -664,7 +679,7 @@ def stream_flutter_native_frames(
 
     done_event = threading.Event()
     cond = threading.Condition()
-    write_q: "queue.Queue[Optional[Tuple[int, int, int, bytes]]]" = queue.Queue(maxsize=16)
+    write_q: "queue.Queue[Optional[Tuple[int, int, int, Any]]]" = queue.Queue(maxsize=24)
     t_stream_start = time.time()
 
     fallback_out_w = int(manifest.get("webRenderWidth") or manifest.get("width") or 1080)
@@ -691,7 +706,7 @@ def stream_flutter_native_frames(
         "error": None,
         "total_frames": expected_total,
     }
-    max_buffer_ahead = max(12, workers * 6)
+    max_buffer_ahead = max(16, workers * 6)
 
     def _writer_loop() -> None:
         while True:
@@ -843,8 +858,8 @@ def stream_flutter_native_frames(
                     klen = struct.unpack(">H", payload[:2])[0]
                     if len(payload) < 2 + klen:
                         raise ValueError("Invalid key length in keyed frame")
-                    key_str = payload[2 : 2 + klen].decode("utf-8", errors="replace")
-                    raw_rgba = payload[2 + klen :]
+                    key_str = bytes(payload[2 : 2 + klen]).decode("utf-8", errors="replace")
+                    raw_rgba = memoryview(payload)[2 + klen :]
                     expected = fw * fh * 4
                     if fw <= 0 or fh <= 0 or len(raw_rgba) != expected:
                         raise ValueError(f"Bad keyed frame {fw}x{fh} ({len(raw_rgba)} != {expected})")
@@ -869,7 +884,7 @@ def stream_flutter_native_frames(
                     conn.sendall(_ACK_OK)
 
                 elif mtype == _MSG_CHECK_KEY:
-                    key_str = (payload or b"").decode("utf-8", errors="replace")
+                    key_str = bytes(payload or b"").decode("utf-8", errors="replace")
                     with cond:
                         # Wait briefly if a sibling worker is currently rendering this exact stateKey
                         wait_deadline = time.time() + 20.0
@@ -950,7 +965,7 @@ def stream_flutter_native_frames(
                     break
 
                 elif mtype == _MSG_ERROR:
-                    msg = (payload or b"").decode("utf-8", errors="ignore").strip() or "Native Skia worker error"
+                    msg = bytes(payload or b"").decode("utf-8", errors="ignore").strip() or "Native Skia worker error"
                     with cond:
                         state["error"] = msg
                         cond.notify_all()

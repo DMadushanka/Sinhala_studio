@@ -1010,7 +1010,8 @@ def _ensure_colab_native_skia_ready(
             caps = _burner_mod.detect_gpu_capabilities(ff_bin)
             print(
                 f"✅ FFmpeg GPU Pipeline: {caps.get('gpuLabel')} · "
-                f"overlay_cuda={'ON (' + str(caps.get('overlayCudaBaseFmt')) + '+' + str(caps.get('overlayCudaOvlFmt')) + ')' if caps.get('hasOverlayCuda') else 'OFF (CPU overlay)'}"
+                f"overlay_cuda={'ON (' + str(caps.get('overlayCudaBaseFmt')) + '+' + str(caps.get('overlayCudaOvlFmt')) + ')' if caps.get('hasOverlayCuda') else 'OFF (CPU overlay)'} · "
+                f"scale_cuda={'ON (GPU NV12)' if caps.get('hasScaleCudaRgba') else 'OFF'}"
             )
         except Exception as ff_exc:
             print(f"⚠️ BtbN CUDA FFmpeg setup note ({ff_exc}); using system ffmpeg.")

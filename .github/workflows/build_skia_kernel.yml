@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -qq -y \
-            g++ xz-utils curl unzip \
+            g++ xz-utils curl unzip ffmpeg \
             libfontconfig1 libfreetype6 fonts-noto-core \
             libegl-dev libgles-dev libegl1 libgles2 libgl1 libglvnd0 libgl1-mesa-dri
 
@@ -201,6 +201,91 @@ jobs:
           _, _, raw_empty = frames[8]
           assert max(raw_empty) == 0, "Expected 100% transparent empty frame at t=0.8s!"
           print("E2E 1080p GPU EGL EMBEDDER PIXEL TEST PASSED 100%!")
+          PY
+
+          # 5B. Real FFmpeg Audio Split / Ripple-Delete / Muted-Cut E2E Verification Test!
+          python3 - <<PY
+          import math, os, shutil, struct, subprocess, sys, tempfile, wave
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "cloud_burn_worker"))
+          import burner
+
+          tmp = tempfile.mkdtemp(prefix="ci_audio_split_")
+          try:
+              src_wav = os.path.join(tmp, "song.wav")
+              sr = 48000
+              with wave.open(src_wav, "wb") as wf:
+                  wf.setnchannels(2)
+                  wf.setsampwidth(2)
+                  wf.setframerate(sr)
+                  buf = bytearray()
+                  for i in range(sr * 6):
+                      t = i / sr
+                      freq = 440.0 if t < 2.0 else (880.0 if t < 4.0 else 1320.0)
+                      amp = 24000 if t < 2.0 else (18000 if t < 4.0 else 12000)
+                      v = int(amp * math.sin(2.0 * math.pi * freq * t))
+                      buf.extend(struct.pack("<hh", v, v))
+                  wf.writeframes(buf)
+
+              def rms_win(p, s, e):
+                  with wave.open(p, "rb") as wf:
+                      r = wf.getframerate()
+                      wf.setpos(int(s * r))
+                      raw = wf.readframes(int((e - s) * r))
+                  vals = struct.unpack(f"<{len(raw)//2}h", raw)
+                  return math.sqrt(sum(x*x for x in vals) / max(1, len(vals)))
+
+              # Scenario 1: Ripple-delete middle (2..4s deleted, 4..6s moved to timeline 2..4s)
+              out1 = os.path.join(tmp, "ripple.mp4")
+              m1 = {
+                  "format": "mp4", "mode": "audio_gradient", "width": 320, "height": 320,
+                  "targetFps": 10, "qualityMode": "balanced", "durationMs": 4000,
+                  "audioAssetKey": "a0", "useFlutterNative": False, "useFlutterWeb": False,
+                  "sceneSpec": {
+                      "showCaptionsLayer": False, "showEffectsLayer": False,
+                      "audioMixSpec": {
+                          "mainAudioTimelineEdited": True,
+                          "mainAudioFx": {"volume": 1.0, "isMuted": False},
+                          "mainAudioSegments": [
+                              {"id": "p1", "startSeconds": 0.0, "endSeconds": 2.0, "timelineStartSeconds": 0.0, "isCut": False, "isDeleted": False, "volume": 1.0},
+                              {"id": "p2", "startSeconds": 2.0, "endSeconds": 4.0, "timelineStartSeconds": 2.0, "isCut": True, "isDeleted": True, "volume": 1.0},
+                              {"id": "p3", "startSeconds": 4.0, "endSeconds": 6.0, "timelineStartSeconds": 2.0, "isCut": False, "isDeleted": False, "volume": 1.0},
+                          ],
+                          "clips": [],
+                      },
+                  },
+              }
+              burner.burn_manifest(m1, {"a0": src_wav}, out1)
+              dec1 = os.path.join(tmp, "dec1.wav")
+              subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", out1, "-ac", "2", "-ar", "48000", dec1], check=True)
+              r1, r3 = rms_win(dec1, 0.2, 1.8), rms_win(dec1, 2.2, 3.8)
+              print(f"CI Audio Ripple-Delete RMS: p1={r1:.0f}, shifted_p3={r3:.0f}")
+              assert 13000 < r1 < 20000 and 6000 < r3 < 11000, (r1, r3)
+
+              # Scenario 2: Non-ripple cut/mute middle (2..4s silent)
+              out2 = os.path.join(tmp, "cut.mp4")
+              m2 = dict(m1, durationMs=6000)
+              m2["sceneSpec"] = {
+                  "showCaptionsLayer": False, "showEffectsLayer": False,
+                  "audioMixSpec": {
+                      "mainAudioTimelineEdited": False,
+                      "mainAudioFx": {"volume": 1.0, "isMuted": False},
+                      "mainAudioSegments": [
+                          {"id": "p1", "startSeconds": 0.0, "endSeconds": 2.0, "timelineStartSeconds": 0.0, "isCut": False, "isDeleted": False, "volume": 1.0},
+                          {"id": "p2", "startSeconds": 2.0, "endSeconds": 4.0, "timelineStartSeconds": 2.0, "isCut": True, "isDeleted": False, "volume": 1.0},
+                          {"id": "p3", "startSeconds": 4.0, "endSeconds": 6.0, "timelineStartSeconds": 4.0, "isCut": False, "isDeleted": False, "volume": 1.0},
+                      ],
+                      "clips": [],
+                  },
+              }
+              burner.burn_manifest(m2, {"a0": src_wav}, out2)
+              dec2 = os.path.join(tmp, "dec2.wav")
+              subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", out2, "-ac", "2", "-ar", "48000", dec2], check=True)
+              ra, rg, rb = rms_win(dec2, 0.2, 1.8), rms_win(dec2, 2.2, 3.8), rms_win(dec2, 4.2, 5.8)
+              print(f"CI Audio Cut-Mute RMS: a={ra:.0f}, gap={rg:.0f}, b={rb:.0f}")
+              assert ra > 12000 and rg < 50 and rb > 6000, (ra, rg, rb)
+              print("E2E FFMPEG AUDIO SPLIT & DELETE TESTS PASSED 100%!")
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
           PY
 
           # 6. Compress cloud_renderer.dill.xz & write skia_kernel_meta.json
