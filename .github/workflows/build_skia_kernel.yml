@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -qq -y \
-            g++ xz-utils curl unzip ffmpeg \
+            g++ xz-utils curl unzip ffmpeg python3-pil \
             libfontconfig1 libfreetype6 fonts-noto-core \
             libegl-dev libgles-dev libegl1 libgles2 libgl1 libglvnd0 libgl1-mesa-dri
 
