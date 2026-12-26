@@ -910,16 +910,34 @@ def _display_colab_ready_banner(gpu_label: str, mode_note: str, pairing_code: st
                 pass
 
         acct_html = f" &nbsp;|&nbsp; <b>Account:</b> {email}" if email else ""
+        wdir_here = os.path.dirname(os.path.abspath(__file__))
+        gpu_skia_info = {"available": False, "hwGpu": False, "renderer": ""}
+        cuda_ovl_on = False
         try:
             import flutter_native_renderer as _fnr
-            skia_ok = _fnr.is_flutter_native_renderer_available(os.path.dirname(os.path.abspath(__file__)))
+            skia_ok = _fnr.is_flutter_native_renderer_available(wdir_here)
+            gpu_skia_info = _fnr.probe_gpu_embedder(wdir_here)
         except Exception:
             skia_ok = False
-        renderer_label = (
-            "Flutter Native C++ Skia (True 1080p • Smart Frame Dedup • Mobile WYSIWYG Parity)"
-            if skia_ok
-            else "Pillow Fallback Engine"
-        )
+        try:
+            import burner as _b_mod
+            cuda_ovl_on = bool(_b_mod.detect_gpu_capabilities().get("hasOverlayCuda"))
+        except Exception:
+            cuda_ovl_on = False
+
+        if gpu_skia_info.get("available") and gpu_skia_info.get("hwGpu"):
+            gl_r = str(gpu_skia_info.get("renderer") or "NVIDIA GPU").split("/")[0].strip()
+            renderer_label = (
+                f"⚡ TRUE GPU Flutter Skia ({gl_r} EGL OpenGL ES)"
+                f"{' + BtbN CUDA overlay_cuda' if cuda_ovl_on else ''}"
+            )
+        elif skia_ok:
+            renderer_label = (
+                f"Flutter Native C++ Skia (True 1080p • Smart Frame Dedup)"
+                f"{' + BtbN CUDA overlay_cuda' if cuda_ovl_on else ''}"
+            )
+        else:
+            renderer_label = "Pillow Fallback Engine"
         gpu_warning_html = ""
         if "NVENC" not in gpu_label.upper():
             gpu_warning_html = """
@@ -977,20 +995,50 @@ def _ensure_colab_native_skia_ready(
 
         if sys.platform.startswith("linux"):
             subprocess.run(
-                ["apt-get", "-qq", "install", "-y", "libfontconfig1", "libfreetype6", "libegl1", "libgl1"],
+                ["apt-get", "-qq", "install", "-y", "libfontconfig1", "libfreetype6", "libegl1", "libgles2", "libgl1", "libglvnd0"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
             )
 
         import flutter_native_renderer
         import burner as _burner_mod
         importlib.reload(flutter_native_renderer)
+        importlib.reload(_burner_mod)
+
+        # 1. Install BtbN static GPL FFmpeg with full `overlay_cuda` + `scale_cuda` + `h264_nvenc`
+        try:
+            ff_bin, _ = _burner_mod.ensure_btbn_cuda_ffmpeg(wdir)
+            caps = _burner_mod.detect_gpu_capabilities(ff_bin)
+            print(
+                f"✅ FFmpeg GPU Pipeline: {caps.get('gpuLabel')} · "
+                f"overlay_cuda={'ON (' + str(caps.get('overlayCudaBaseFmt')) + '+' + str(caps.get('overlayCudaOvlFmt')) + ')' if caps.get('hasOverlayCuda') else 'OFF (CPU overlay)'}"
+            )
+        except Exception as ff_exc:
+            print(f"⚠️ BtbN CUDA FFmpeg setup note ({ff_exc}); using system ffmpeg.")
+
+        # 2. Download Skia kernel + flutter_tester fallback + TRUE GPU EGL Embedder!
         flutter_native_renderer.download_cloud_renderer_dill(repo_raw_base, wdir)
         tester_bin, _ = flutter_native_renderer.ensure_linux_flutter_tester(wdir)
         flutter_native_renderer.ensure_cloud_renderer_dill(wdir)
-        importlib.reload(_burner_mod)
+
+        try:
+            flutter_native_renderer.ensure_nvidia_egl_ready()
+            flutter_native_renderer.ensure_linux_gpu_embedder(wdir)
+            gprobe = flutter_native_renderer.probe_gpu_embedder(wdir, force=True)
+            if gprobe.get("available") and gprobe.get("hwGpu"):
+                print(
+                    f"⚡ TRUE GPU Flutter Skia EGL Embedder ACTIVE: "
+                    f"{gprobe.get('vendor')} · {gprobe.get('renderer')} ({gprobe.get('version')})!"
+                )
+            else:
+                print(
+                    f"ℹ️ GPU EGL probe saw software/no-GPU ({gprobe.get('renderer') or gprobe.get('error')}); "
+                    f"using native CPU Skia ({os.path.basename(tester_bin)})."
+                )
+        except Exception as gpu_exc:
+            print(f"⚠️ GPU EGL embedder setup note ({gpu_exc}); using native Skia ({os.path.basename(tester_bin)}).")
+
         globals()["burn_manifest"] = _burner_mod.burn_manifest
         globals()["detect_gpu_and_encoder"] = _burner_mod.detect_gpu_and_encoder
-        print(f"✅ Flutter Native C++ Skia Engine active ({os.path.basename(tester_bin)}) — 100% Editor Parity!")
     except Exception as exc:
         print(f"⚠️ Native Skia auto-setup note ({exc}); Pillow fallback available.")
 

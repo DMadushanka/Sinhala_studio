@@ -1,10 +1,12 @@
-name: Build Native Flutter Skia Cloud Kernel
+name: Build Native Flutter Skia & GPU EGL Embedder
 
 on:
   push:
     branches: [ main ]
     paths:
       - 'cloud_burn_worker/skia_renderer_src.tar.xz'
+      - 'cloud_burn_worker/gpu_embedder/**'
+      - 'cloud_burn_worker/flutter_native_renderer.py'
       - '.github/workflows/build_skia_kernel.yml'
   workflow_dispatch:
 
@@ -24,10 +26,13 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Install Linux Skia runtime libs
+      - name: Install Linux Skia, EGL & C++ build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -qq -y xz-utils libfontconfig1 libfreetype6 libegl1 libgl1
+          sudo apt-get install -qq -y \
+            g++ xz-utils curl unzip \
+            libfontconfig1 libfreetype6 fonts-noto-core \
+            libegl-dev libgles-dev libegl1 libgles2 libgl1 libglvnd0 libgl1-mesa-dri
 
       - name: Extract minimal renderer source & resolve packages
         run: |
@@ -37,8 +42,9 @@ jobs:
           flutter precache --linux --no-android --no-ios --no-web --no-macos --no-windows
           flutter pub get
 
-      - name: Compile cloud_renderer.dill & smoke-test on Linux flutter_tester
+      - name: Compile cloud_renderer.dill, build sinhala_gpu_embedder & run 1080p pixel E2E test
         run: |
+          set -euo pipefail
           FLUTTER_ROOT="$(dirname "$(dirname "$(readlink -f "$(which flutter)")")")"
           DART_RT="$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dartaotruntime"
           FE_SNAP="$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64/frontend_server_aot.dart.snapshot"
@@ -67,6 +73,7 @@ jobs:
           )"
           echo "FLUTTER_ROOT=$FLUTTER_ROOT ENGINE_REV=$ENGINE_REV CONTENT_HASH=$CONTENT_HASH"
 
+          # 1. Compile cloud_renderer.dill
           cd /tmp/skia_build
           "$DART_RT" "$FE_SNAP" \
             --sdk-root "$SDK_ROOT" \
@@ -75,56 +82,170 @@ jobs:
             --packages /tmp/skia_build/.dart_tool/package_config.json \
             --output-dill /tmp/cloud_renderer.dill \
             /tmp/skia_build/lib/cloud_native_renderer_main.dart
-
           ls -lh /tmp/cloud_renderer.dill
 
-          # Smoke-test Linux flutter_tester right here on Ubuntu!
+          # 2. Smoke-test Linux flutter_tester fallback
           set +e
           OUT="$(LD_LIBRARY_PATH="$(dirname "$TESTER")" "$TESTER" \
             --non-interactive --disable-vm-service --disable-dart-asserts \
             --enable-software-rendering --icu-data-file-path="$ICUDTL" \
             /tmp/cloud_renderer.dill 2>&1)"
           set -e
-          echo "SMOKE TEST OUTPUT: $OUT"
+          echo "FLUTTER_TESTER SMOKE: $OUT"
           echo "$OUT" | grep -q "Missing SINHALA_MANIFEST_PATH"
 
-          # Resolve working Google CDN artifacts.zip URL
+          # 3. Resolve working Google CDN URLs (artifacts.zip + linux-x64-embedder.zip)
           ARTIFACTS_URL="https://storage.googleapis.com/flutter_infra_release/flutter/${ENGINE_REV}/linux-x64/artifacts.zip"
           if ! curl -sfI "$ARTIFACTS_URL" >/dev/null 2>&1 && [ -n "$CONTENT_HASH" ]; then
             ENGINE_REV="$CONTENT_HASH"
             ARTIFACTS_URL="https://storage.googleapis.com/flutter_infra_release/flutter/${ENGINE_REV}/linux-x64/artifacts.zip"
           fi
-          curl -sfI "$ARTIFACTS_URL" | head -n 5
+          EMBEDDER_ZIP_URL="https://storage.googleapis.com/flutter_infra_release/flutter/${ENGINE_REV}/linux-x64/linux-x64-embedder.zip"
+          curl -sfI "$ARTIFACTS_URL" | head -n 3
+          curl -sfI "$EMBEDDER_ZIP_URL" | head -n 3
 
-          # Compress to cloud_renderer.dill.xz & write skia_kernel_meta.json
+          # 4. Download linux-x64-embedder.zip & compile C++ Headless NVIDIA EGL Embedder
+          mkdir -p /tmp/embedder_sdk
+          curl -sSL "$EMBEDDER_ZIP_URL" -o /tmp/embedder_sdk/linux-x64-embedder.zip
+          unzip -oq /tmp/embedder_sdk/linux-x64-embedder.zip -d /tmp/embedder_sdk
+          cp "$ICUDTL" /tmp/embedder_sdk/icudtl.dat
+
+          g++ -O2 -std=c++17 \
+            "$GITHUB_WORKSPACE/cloud_burn_worker/gpu_embedder/sinhala_gpu_embedder.cpp" \
+            -I/tmp/embedder_sdk -L/tmp/embedder_sdk \
+            -lflutter_engine -lEGL -lGLESv2 -ldl -lpthread \
+            -Wl,-rpath,'$ORIGIN' \
+            -o /tmp/embedder_sdk/sinhala_gpu_embedder
+          chmod +x /tmp/embedder_sdk/sinhala_gpu_embedder
+          ls -lh /tmp/embedder_sdk/sinhala_gpu_embedder
+
+          # 5. End-to-End 1080x1920 Pixel Verification Test of sinhala_gpu_embedder!
+          cp /tmp/cloud_renderer.dill /tmp/embedder_sdk/cloud_renderer.dill
+          set +e
+          /tmp/embedder_sdk/sinhala_gpu_embedder --probe-gpu
+          echo "PROBE_GPU_RC=$?"
+          set -e
+
+          python3 - <<PY
+          import os, sys
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "cloud_burn_worker"))
+          import flutter_native_renderer as fnr
+
+          os.environ["SINHALA_GPU_EMBEDDER_BIN"] = "/tmp/embedder_sdk/sinhala_gpu_embedder"
+          os.environ["SINHALA_ALLOW_SW_GPU_EMBEDDER"] = "1"
+
+          manifest = {
+              "width": 1080,
+              "height": 1920,
+              "webRenderWidth": 1080,
+              "webRenderFps": 10,
+              "durationMs": 1000,
+              "renderBgPhotosInFlutter": False,
+              "sceneSpec": {
+                  "stageWidth": 300.0,
+                  "stageHeight": 533.3333,
+                  "showCaptionsLayer": True,
+                  "showEffectsLayer": False,
+                  "captionRelativeX": 0.5,
+                  "captionRelativeY": 0.82,
+                  "captionStyle": {
+                      "fontFamily": "Noto Sans Sinhala",
+                      "fontSize": 32.0,
+                      "textColorArgb": 0xFFFBE35F,
+                      "strokeColorArgb": 0xFF000000,
+                      "strokeWidth": 3.0,
+                      "showBackgroundBox": True,
+                      "backgroundColorArgb": 0xDD111827,
+                      "backgroundOpacity": 0.85,
+                      "animationType": "none",
+                      "animationPattern": "bySentence",
+                      "glowEnabled": True,
+                      "glowStyle": "softHalo",
+                      "glowColorArgb": 0xFF00E5FF,
+                      "glowRadius": 12.0,
+                  },
+                  "segments": [
+                      {"id": 1, "start": 0.0, "end": 0.6, "text": "SINHALA GPU TEST"},
+                  ],
+              },
+          }
+
+          frames = {}
+          def on_frame(idx, w, h, data):
+              frames[idx] = (w, h, data)
+
+          stats = fnr.stream_flutter_native_frames(
+              manifest=manifest,
+              asset_paths={},
+              on_frame=on_frame,
+              worker_dir="/tmp/embedder_sdk",
+              num_workers=2,
+              fallback_font_path="/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+          )
+          print("E2E GPU EMBEDDER STATS:", stats)
+          assert stats["backend"] == "nvidia_t4_egl_skia", stats
+          assert stats["framesWritten"] == 10, stats
+          assert stats["frameWidth"] == 1080 and stats["frameHeight"] == 1920, stats
+          assert stats["framesEmpty"] >= 3, f"Expected empty gap frames >=3, got {stats}"
+          assert stats["framesRendered"] <= 3, f"Expected cross-worker dedup <=3 renders, got {stats}"
+
+          # Verify Frame 1 has bright non-zero pixels in lower half (y > 1000) -> proves zero 32x32 clipping!
+          w, h, raw = frames[1]
+          row_stride = w * 4
+          lower_slice = raw[1000 * row_stride :]
+          nonzero_alpha = sum(1 for i in range(3, len(lower_slice), 4) if lower_slice[i] > 180)
+          print(f"Lower-half opaque pixels (y>=1000): {nonzero_alpha}")
+          assert nonzero_alpha > 2000, f"Caption missing or clipped in lower half! nonzero_alpha={nonzero_alpha}"
+
+          # Verify Frame 8 (empty gap at 0.8s) is 100% transparent!
+          _, _, raw_empty = frames[8]
+          assert max(raw_empty) == 0, "Expected 100% transparent empty frame at t=0.8s!"
+          print("E2E 1080p GPU EGL EMBEDDER PIXEL TEST PASSED 100%!")
+          PY
+
+          # 6. Compress cloud_renderer.dill.xz & write skia_kernel_meta.json
           xz -6 -T0 -c /tmp/cloud_renderer.dill > /tmp/cloud_renderer.dill.xz
           SHA256="$(sha256sum /tmp/cloud_renderer.dill.xz | awk '{print $1}')"
           SIZE="$(stat -c%s /tmp/cloud_renderer.dill.xz)"
+          GPU_SHA256="$(sha256sum /tmp/embedder_sdk/sinhala_gpu_embedder | awk '{print $1}')"
+          GPU_SIZE="$(stat -c%s /tmp/embedder_sdk/sinhala_gpu_embedder)"
           FLUTTER_VER="$(flutter --version --machine | python3 -c 'import json,sys; print(json.load(sys.stdin).get("frameworkVersion",""))')"
 
           python3 - <<PY
           import json
+          rel = "https://github.com/${GITHUB_REPOSITORY}/releases/download/skia-kernel"
           meta = {
               "engineRev": "${ENGINE_REV}",
               "flutterVersion": "${FLUTTER_VER}",
               "artifactsUrl": "${ARTIFACTS_URL}",
-              "kernelUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/skia-kernel/cloud_renderer.dill.xz",
+              "embedderZipUrl": "${EMBEDDER_ZIP_URL}",
+              "kernelUrl": f"{rel}/cloud_renderer.dill.xz",
               "sha256": "${SHA256}",
               "size": int("${SIZE}"),
+              "gpuEmbedderUrl": f"{rel}/sinhala_gpu_embedder",
+              "gpuEmbedderSha256": "${GPU_SHA256}",
+              "gpuEmbedderSize": int("${GPU_SIZE}"),
           }
           with open("/tmp/skia_kernel_meta.json", "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           print(json.dumps(meta, indent=2))
           PY
 
-      - name: Publish cloud_renderer.dill.xz & skia_kernel_meta.json to Release
+      - name: Publish cloud_renderer.dill.xz, sinhala_gpu_embedder & metadata to Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view skia-kernel >/dev/null 2>&1; then
-            gh release upload skia-kernel /tmp/cloud_renderer.dill.xz /tmp/skia_kernel_meta.json --clobber
+            gh release upload skia-kernel \
+              /tmp/cloud_renderer.dill.xz \
+              /tmp/embedder_sdk/sinhala_gpu_embedder \
+              /tmp/skia_kernel_meta.json \
+              --clobber
           else
-            gh release create skia-kernel /tmp/cloud_renderer.dill.xz /tmp/skia_kernel_meta.json \
-              --title "Sinhala Studio Native Skia Cloud Kernel" \
-              --notes "Auto-built platform-independent Native Flutter C++ Skia kernel for Google Colab 100% WYSIWYG parity."
+            gh release create skia-kernel \
+              /tmp/cloud_renderer.dill.xz \
+              /tmp/embedder_sdk/sinhala_gpu_embedder \
+              /tmp/skia_kernel_meta.json \
+              --title "Sinhala Studio Native Skia + GPU EGL Cloud Kernel" \
+              --notes "Auto-built Native Flutter C++ Skia kernel + Headless NVIDIA T4 GPU EGL Embedder for Google Colab."
           fi

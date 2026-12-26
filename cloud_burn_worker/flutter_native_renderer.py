@@ -58,6 +58,265 @@ _ACK_CANCEL = b"\x01"
 _ACK_CACHE_HIT = b"\x02"
 
 _KEY_CACHE_MAX_ENTRIES = 24
+_GPU_EMBEDDER_PROBE_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def ensure_nvidia_egl_ready() -> Dict[str, str]:
+    """
+    Configures Linux GLVND / NVIDIA EGL environment on headless Google Colab T4
+    containers so EGL binds directly to the NVIDIA Tesla T4 GPU instead of
+    falling back to Mesa CPU `llvmpipe`.
+    Returns extra environment variables to apply when launching `sinhala_gpu_embedder`.
+    """
+    extra_env: Dict[str, str] = {}
+    if not sys.platform.startswith("linux"):
+        return extra_env
+
+    # Check if NVIDIA EGL userspace library is available on this host
+    has_nv_egl = False
+    try:
+        ld_out = subprocess.check_output(
+            ["ldconfig", "-p"], stderr=subprocess.DEVNULL, text=True, timeout=5
+        )
+        has_nv_egl = "libEGL_nvidia.so" in ld_out
+    except Exception:
+        pass
+
+    nv_lib_dirs = [
+        d for d in (
+            "/usr/lib64-nvidia",
+            "/usr/local/nvidia/lib64",
+            "/usr/local/nvidia/lib",
+            "/usr/lib/x86_64-linux-gnu",
+        )
+        if os.path.isdir(d)
+    ]
+    if not has_nv_egl:
+        for d in nv_lib_dirs:
+            if os.path.exists(os.path.join(d, "libEGL_nvidia.so.0")):
+                has_nv_egl = True
+                break
+
+    if has_nv_egl:
+        vendor_file = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+        if not os.path.isfile(vendor_file):
+            try:
+                os.makedirs(os.path.dirname(vendor_file), exist_ok=True)
+                with open(vendor_file, "w", encoding="utf-8") as vf:
+                    json.dump(
+                        {
+                            "file_format_version": "1.0.0",
+                            "ICD": {"library_path": "libEGL_nvidia.so.0"},
+                        },
+                        vf,
+                        indent=2,
+                    )
+            except Exception:
+                pass
+        if os.path.isfile(vendor_file):
+            extra_env["__EGL_VENDOR_LIBRARY_FILENAMES"] = vendor_file
+        extra_env["EGL_PLATFORM"] = "device"
+
+    if nv_lib_dirs:
+        prev_ld = os.environ.get("LD_LIBRARY_PATH", "")
+        parts = [p for p in nv_lib_dirs if p not in prev_ld.split(":")]
+        if parts:
+            extra_env["LD_LIBRARY_PATH"] = (
+                ":".join(parts) + (f":{prev_ld}" if prev_ld else "")
+            )
+    return extra_env
+
+
+def _default_gpu_embedder_dir(worker_dir: Optional[str] = None) -> str:
+    base = worker_dir or os.path.dirname(os.path.abspath(__file__))
+    rev = _active_engine_rev(worker_dir)
+    return os.path.join(base, f"flutter_gpu_embedder_{rev[:10]}")
+
+
+def find_gpu_embedder(worker_dir: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """Returns (sinhala_gpu_embedder_bin, icudtl_dat_path) if installed locally on Linux."""
+    if not sys.platform.startswith("linux"):
+        return None, None
+
+    env_bin = os.environ.get("SINHALA_GPU_EMBEDDER_BIN", "").strip()
+    if env_bin and os.path.isfile(env_bin):
+        d = os.path.dirname(env_bin)
+        icu = os.path.join(d, "icudtl.dat")
+        if not os.path.isfile(icu):
+            _, icu = find_flutter_tester(worker_dir)
+        if icu and os.path.isfile(icu):
+            return env_bin, icu
+
+    rev = _active_engine_rev(worker_dir)
+    candidates: List[str] = []
+    if worker_dir:
+        candidates.append(os.path.join(worker_dir, f"flutter_gpu_embedder_{rev[:10]}"))
+        candidates.append(os.path.join(worker_dir, "flutter_gpu_embedder"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(here, f"flutter_gpu_embedder_{rev[:10]}"))
+    candidates.append(os.path.join(here, "flutter_gpu_embedder"))
+    candidates.append(f"/content/sinhala_studio_worker/flutter_gpu_embedder_{rev[:10]}")
+
+    _, fallback_icu = find_flutter_tester(worker_dir)
+    for d in candidates:
+        bin_p = os.path.join(d, "sinhala_gpu_embedder")
+        eng_so = os.path.join(d, "libflutter_engine.so")
+        icu_p = os.path.join(d, "icudtl.dat")
+        if not os.path.isfile(icu_p) and fallback_icu:
+            icu_p = fallback_icu
+        if os.path.isfile(bin_p) and os.path.isfile(eng_so) and icu_p and os.path.isfile(icu_p):
+            return bin_p, icu_p
+    return None, None
+
+
+def ensure_linux_gpu_embedder(
+    worker_dir: Optional[str] = None,
+    release_base: str = DEFAULT_RELEASE_BASE,
+) -> Tuple[str, str]:
+    """
+    On Linux x64 (Google Colab T4), downloads:
+      1. `sinhala_gpu_embedder` (~60 KB prebuilt C++ NVIDIA EGL Flutter embedder from GitHub Release)
+      2. Google's official `linux-x64-embedder.zip` (`libflutter_engine.so`, ~15 MB, ~0.8s on Colab)
+         matching the exact Flutter Engine revision in `skia_kernel_meta.json`
+      3. `icudtl.dat` (reused from `flutter_tester` dir or downloaded cleanly)
+    """
+    existing_bin, existing_icu = find_gpu_embedder(worker_dir)
+    if existing_bin and existing_icu:
+        return existing_bin, existing_icu
+
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("GPU EGL embedder is supported on Linux x64 only.")
+
+    meta = _read_local_meta(worker_dir)
+    rev = _active_engine_rev(worker_dir)
+    embedder_zip_url = str(meta.get("embedderZipUrl") or "").strip() or (
+        f"https://storage.googleapis.com/flutter_infra_release/flutter/{rev}/linux-x64/linux-x64-embedder.zip"
+    )
+    gpu_bin_url = str(meta.get("gpuEmbedderUrl") or "").strip() or (
+        f"{release_base.rstrip('/')}/sinhala_gpu_embedder"
+    )
+    want_bin_sha = str(meta.get("gpuEmbedderSha256") or "").lower()
+
+    dest = _default_gpu_embedder_dir(worker_dir)
+    os.makedirs(dest, exist_ok=True)
+    bust = int(time.time())
+
+    # 1. Download libflutter_engine.so from Google's official CDN
+    eng_so_path = os.path.join(dest, "libflutter_engine.so")
+    if not os.path.isfile(eng_so_path):
+        zip_path = os.path.join(dest, "linux-x64-embedder.zip")
+        urllib.request.urlretrieve(embedder_zip_url, zip_path)
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for member in zf.namelist():
+                    if os.path.basename(member) == "libflutter_engine.so":
+                        with zf.open(member) as src, open(eng_so_path, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        os.chmod(eng_so_path, 0o755)
+                        break
+        finally:
+            if os.path.exists(zip_path):
+                os.remove(zip_path)
+
+    # 2. Download prebuilt `sinhala_gpu_embedder` binary from GitHub Release `skia-kernel`
+    bin_path = os.path.join(dest, "sinhala_gpu_embedder")
+    need_bin = True
+    if os.path.isfile(bin_path) and os.path.getsize(bin_path) > 10240:
+        if not want_bin_sha or _sha256_file(bin_path) == want_bin_sha:
+            need_bin = False
+    if need_bin:
+        tmp_bin = bin_path + ".tmp"
+        req = urllib.request.Request(
+            f"{gpu_bin_url}?t={bust}",
+            headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_bin, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        if want_bin_sha and _sha256_file(tmp_bin) != want_bin_sha:
+            os.remove(tmp_bin)
+            raise RuntimeError("SHA-256 mismatch on downloaded sinhala_gpu_embedder")
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, bin_path)
+
+    # 3. Ensure icudtl.dat is available alongside the embedder
+    icu_path = os.path.join(dest, "icudtl.dat")
+    if not os.path.isfile(icu_path):
+        _, existing_icu = find_flutter_tester(worker_dir)
+        if not existing_icu:
+            _, existing_icu = ensure_linux_flutter_tester(worker_dir)
+        if existing_icu and os.path.isfile(existing_icu):
+            shutil.copy2(existing_icu, icu_path)
+
+    if not (os.path.isfile(bin_path) and os.path.isfile(eng_so_path) and os.path.isfile(icu_path)):
+        raise RuntimeError("Incomplete GPU EGL embedder installation.")
+    _GPU_EMBEDDER_PROBE_CACHE.clear()
+    return bin_path, icu_path
+
+
+def probe_gpu_embedder(worker_dir: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
+    """
+    Runs a 0.15s `--probe-gpu` smoke test on `sinhala_gpu_embedder` and caches the result.
+    Confirms whether Flutter Skia can bind directly to the NVIDIA Tesla T4 GPU via EGL!
+    """
+    cache_key = os.path.abspath(worker_dir or os.path.dirname(os.path.abspath(__file__)))
+    if not force and cache_key in _GPU_EMBEDDER_PROBE_CACHE:
+        return _GPU_EMBEDDER_PROBE_CACHE[cache_key]
+
+    result: Dict[str, Any] = {
+        "available": False,
+        "hwGpu": False,
+        "vendor": "",
+        "renderer": "",
+        "version": "",
+        "binPath": "",
+        "icuPath": "",
+        "error": "",
+    }
+    if not sys.platform.startswith("linux"):
+        _GPU_EMBEDDER_PROBE_CACHE[cache_key] = result
+        return result
+
+    bin_p, icu_p = find_gpu_embedder(worker_dir)
+    if not bin_p or not icu_p:
+        _GPU_EMBEDDER_PROBE_CACHE[cache_key] = result
+        return result
+
+    env = dict(os.environ)
+    extra_egl = ensure_nvidia_egl_ready()
+    env.update(extra_egl)
+    embed_dir = os.path.dirname(os.path.abspath(bin_p))
+    prev_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{embed_dir}:{prev_ld}" if prev_ld else embed_dir
+
+    try:
+        proc = subprocess.run(
+            [bin_p, "--probe-gpu"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        out_txt = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        for line in out_txt.splitlines():
+            if "GL_VENDOR=" in line:
+                result["vendor"] = line.split("GL_VENDOR=", 1)[1].strip()
+            elif "GL_RENDERER=" in line:
+                result["renderer"] = line.split("GL_RENDERER=", 1)[1].strip()
+            elif "GL_VERSION=" in line:
+                result["version"] = line.split("GL_VERSION=", 1)[1].strip()
+            elif "HW_GPU=" in line:
+                result["hwGpu"] = line.split("HW_GPU=", 1)[1].strip() == "1"
+        result["binPath"] = bin_p
+        result["icuPath"] = icu_p
+        result["available"] = proc.returncode in (0, 42)
+        if proc.returncode not in (0, 42):
+            result["error"] = out_txt.strip()[-250:]
+    except Exception as exc:
+        result["error"] = str(exc)
+
+    _GPU_EMBEDDER_PROBE_CACHE[cache_key] = result
+    return result
 
 ProgressCb = Optional[Callable[[float, str], None]]
 CancelCb = Optional[Callable[[], bool]]
@@ -300,9 +559,14 @@ def ensure_cloud_renderer_dill(worker_dir: Optional[str] = None) -> Optional[str
 
 
 def is_flutter_native_renderer_available(worker_dir: Optional[str] = None) -> bool:
-    bin_p, icu_p = find_flutter_tester(worker_dir)
     dill_p = ensure_cloud_renderer_dill(worker_dir)
-    return bool(bin_p and icu_p and dill_p)
+    if not dill_p:
+        return False
+    gpu_bin, gpu_icu = find_gpu_embedder(worker_dir)
+    if gpu_bin and gpu_icu:
+        return True
+    bin_p, icu_p = find_flutter_tester(worker_dir)
+    return bool(bin_p and icu_p)
 
 
 def _default_worker_count(total_frames: int) -> int:
@@ -342,12 +606,32 @@ def stream_flutter_native_frames(
     and streams every deterministic RGBA frame strictly in order `0 .. N-1`
     directly to `on_frame(frame_idx, width, height, raw_rgba_bytes)`.
     """
-    tester_bin, icudtl_path = find_flutter_tester(worker_dir)
-    if not tester_bin or not icudtl_path:
-        if sys.platform.startswith("linux"):
-            tester_bin, icudtl_path = ensure_linux_flutter_tester(worker_dir)
-        else:
-            raise RuntimeError("flutter_tester binary or icudtl.dat not found.")
+    # Prefer TRUE Hardware GPU EGL Embedder (`sinhala_gpu_embedder` -> NVIDIA Tesla T4 OpenGL ES 3.0!)
+    # and automatically fall back to `flutter_tester` if HW GPU EGL is unavailable.
+    allow_sw_embed = os.environ.get("SINHALA_ALLOW_SW_GPU_EMBEDDER", "").strip() == "1"
+    disable_gpu_embed = os.environ.get("SINHALA_DISABLE_GPU_EMBEDDER", "").strip() == "1"
+    gpu_probe = (
+        {"available": False, "hwGpu": False}
+        if disable_gpu_embed
+        else probe_gpu_embedder(worker_dir)
+    )
+    use_gpu_embedder = bool(
+        gpu_probe.get("available")
+        and (gpu_probe.get("hwGpu") or allow_sw_embed)
+    )
+
+    if use_gpu_embedder:
+        tester_bin = str(gpu_probe["binPath"])
+        icudtl_path = str(gpu_probe["icuPath"])
+        gpu_renderer_label = str(gpu_probe.get("renderer") or "GPU EGL")
+    else:
+        tester_bin, icudtl_path = find_flutter_tester(worker_dir)
+        if not tester_bin or not icudtl_path:
+            if sys.platform.startswith("linux"):
+                tester_bin, icudtl_path = ensure_linux_flutter_tester(worker_dir)
+            else:
+                raise RuntimeError("flutter_tester binary or icudtl.dat not found.")
+        gpu_renderer_label = ""
 
     dill_path = ensure_cloud_renderer_dill(worker_dir)
     if not dill_path:
@@ -480,9 +764,14 @@ def stream_flutter_native_frames(
                     if on_progress and (nxt % 6 == 0 or nxt == tot - 1):
                         frac = (nxt + 1) / float(max(1, tot))
                         fps_now = (nxt + 1) / max(0.2, time.time() - t_stream_start)
+                        mode_tag = (
+                            f"GPU Skia ({gpu_renderer_label.split('/')[0].strip()})"
+                            if use_gpu_embedder
+                            else "Flutter Skia Render"
+                        )
                         on_progress(
                             frac,
-                            f"Flutter Skia Render: {int(frac * 100)}% ({nxt + 1}/{tot} · {fps_now:.1f} fps)",
+                            f"{mode_tag}: {int(frac * 100)}% ({nxt + 1}/{tot} · {fps_now:.1f} fps)",
                         )
                 finally:
                     cond.acquire()
@@ -703,33 +992,58 @@ def stream_flutter_native_frames(
     threading.Thread(target=_accept_loop, daemon=True).start()
 
     engine_dir = os.path.dirname(os.path.abspath(tester_bin))
+    extra_egl_env = ensure_nvidia_egl_ready() if use_gpu_embedder else {}
+    gpu_assets_dir = ""
+    if use_gpu_embedder:
+        gpu_assets_dir = os.path.join(work_tmp, "flutter_assets")
+        os.makedirs(gpu_assets_dir, exist_ok=True)
+        kb_path = os.path.join(gpu_assets_dir, "kernel_blob.bin")
+        try:
+            os.symlink(os.path.abspath(dill_path), kb_path)
+        except Exception:
+            shutil.copy2(dill_path, kb_path)
+
     procs: List[subprocess.Popen] = []
     stderr_lines: List[str] = []
     stderr_lock = threading.Lock()
 
     for wi in range(workers):
         env = dict(os.environ)
+        env.update(extra_egl_env)
         env["SINHALA_MANIFEST_PATH"] = manifest_file
         env["SINHALA_ASSETS_PATH"] = assets_file
         env["SINHALA_TCP_PORT"] = str(port)
         env["SINHALA_FRAME_OFFSET"] = str(wi)
         env["SINHALA_FRAME_STRIDE"] = str(workers)
         env["SINHALA_WORKER_ID"] = str(wi)
+        if use_gpu_embedder:
+            env["SINHALA_GPU_EMBEDDER"] = "1"
         if fallback_font_path:
             env["SINHALA_FALLBACK_FONT"] = fallback_font_path
         if sys.platform.startswith("linux"):
             prev_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = f"{engine_dir}:{prev_ld}" if prev_ld else engine_dir
 
-        cmd = [
-            tester_bin,
-            "--non-interactive",
-            "--disable-vm-service",
-            "--disable-dart-asserts",
-            "--enable-software-rendering",
-            f"--icu-data-file-path={icudtl_path}",
-            dill_path,
-        ]
+        if use_gpu_embedder:
+            cmd = [
+                tester_bin,
+                f"--assets-dir={gpu_assets_dir}",
+                f"--icu-data={icudtl_path}",
+                "--width=32",
+                "--height=32",
+            ]
+            if allow_sw_embed:
+                cmd.append("--allow-sw-gpu")
+        else:
+            cmd = [
+                tester_bin,
+                "--non-interactive",
+                "--disable-vm-service",
+                "--disable-dart-asserts",
+                "--enable-software-rendering",
+                f"--icu-data-file-path={icudtl_path}",
+                dill_path,
+            ]
         p = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         procs.append(p)
 
@@ -800,7 +1114,8 @@ def stream_flutter_native_frames(
                 "framesEmpty": state["frames_empty"],
                 "framesWritten": state["frames_written"],
                 "workers": workers,
-                "backend": "native_skia_cpp",
+                "backend": "nvidia_t4_egl_skia" if use_gpu_embedder else "native_skia_cpp",
+                "gpuRenderer": gpu_renderer_label,
             }
     finally:
         done_event.set()

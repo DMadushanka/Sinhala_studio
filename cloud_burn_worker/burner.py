@@ -33,6 +33,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -74,16 +75,142 @@ CancelCb = Optional[Callable[[], bool]]
 
 
 _GPU_CAPS_CACHE: Dict[str, Dict[str, Any]] = {}
+_BTBN_FFMPEG_URL = (
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+    "ffmpeg-master-latest-linux64-gpl.tar.xz"
+)
+_PREFERRED_FFMPEG: Dict[str, str] = {"ffmpeg": "", "ffprobe": ""}
+
+
+def _ffmpeg_has_filter(ffmpeg_bin: str, filter_name: str) -> bool:
+    try:
+        out = subprocess.check_output(
+            [ffmpeg_bin, "-hide_banner", "-filters"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=8,
+        )
+        return filter_name in out
+    except Exception:
+        return False
+
+
+def resolve_best_ffmpeg(
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+    worker_dir: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Prefers BtbN CUDA-enabled FFmpeg if installed locally on Linux."""
+    if ffmpeg_bin == "ffmpeg":
+        if _PREFERRED_FFMPEG["ffmpeg"] and os.path.isfile(_PREFERRED_FFMPEG["ffmpeg"]):
+            ff = _PREFERRED_FFMPEG["ffmpeg"]
+            fp = _PREFERRED_FFMPEG["ffprobe"] if (ffprobe_bin == "ffprobe" and os.path.isfile(_PREFERRED_FFMPEG["ffprobe"])) else ffprobe_bin
+            return ff, fp
+        candidates = []
+        if worker_dir:
+            candidates.append(os.path.join(worker_dir, "ffmpeg_btbn"))
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates.append(os.path.join(here, "ffmpeg_btbn"))
+        candidates.append("/content/sinhala_studio_worker/ffmpeg_btbn")
+        for d in candidates:
+            cand_ff = os.path.join(d, "ffmpeg")
+            cand_fp = os.path.join(d, "ffprobe")
+            if os.path.isfile(cand_ff):
+                _PREFERRED_FFMPEG["ffmpeg"] = cand_ff
+                if os.path.isfile(cand_fp):
+                    _PREFERRED_FFMPEG["ffprobe"] = cand_fp
+                return cand_ff, (cand_fp if (ffprobe_bin == "ffprobe" and os.path.isfile(cand_fp)) else ffprobe_bin)
+    return ffmpeg_bin, ffprobe_bin
+
+
+def ensure_btbn_cuda_ffmpeg(worker_dir: Optional[str] = None) -> Tuple[str, str]:
+    """
+    On Linux x64 with an NVIDIA GPU (Google Colab T4), ensures an FFmpeg build
+    with full CUDA filters (`overlay_cuda`, `scale_cuda`, `h264_nvenc`) is installed.
+    Stock Ubuntu `apt` FFmpeg lacks `overlay_cuda`, so this downloads BtbN's
+    official static linux64-gpl build (~45 MB, ~1.5s on Colab) into `worker_dir/ffmpeg_btbn/`.
+    """
+    ff_cur, fp_cur = resolve_best_ffmpeg("ffmpeg", "ffprobe", worker_dir)
+    if not sys.platform.startswith("linux"):
+        return ff_cur, fp_cur
+
+    # Skip download if no NVIDIA GPU is attached
+    has_nv = False
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        has_nv = bool(out)
+    except Exception:
+        has_nv = False
+    if not has_nv:
+        return ff_cur, fp_cur
+
+    if _ffmpeg_has_filter(ff_cur, "overlay_cuda"):
+        return ff_cur, fp_cur
+
+    base = worker_dir or os.path.dirname(os.path.abspath(__file__))
+    dest_dir = os.path.join(base, "ffmpeg_btbn")
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_ff = os.path.join(dest_dir, "ffmpeg")
+    dest_fp = os.path.join(dest_dir, "ffprobe")
+    if os.path.isfile(dest_ff) and _ffmpeg_has_filter(dest_ff, "overlay_cuda"):
+        _PREFERRED_FFMPEG["ffmpeg"] = dest_ff
+        if os.path.isfile(dest_fp):
+            _PREFERRED_FFMPEG["ffprobe"] = dest_fp
+        _GPU_CAPS_CACHE.clear()
+        return dest_ff, (dest_fp if os.path.isfile(dest_fp) else fp_cur)
+
+    import tarfile
+    import urllib.request
+
+    tar_path = os.path.join(dest_dir, "ffmpeg_btbn.tar.xz")
+    try:
+        req = urllib.request.Request(
+            _BTBN_FFMPEG_URL,
+            headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out_f:
+            shutil.copyfileobj(resp, out_f, length=1024 * 1024)
+        with tarfile.open(tar_path, "r:xz") as tf:
+            for member in tf.getmembers():
+                bname = os.path.basename(member.name)
+                if bname in ("ffmpeg", "ffprobe") and member.isfile():
+                    out_p = os.path.join(dest_dir, bname)
+                    src_f = tf.extractfile(member)
+                    if src_f is not None:
+                        with src_f, open(out_p, "wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+                        os.chmod(out_p, 0o755)
+    finally:
+        if os.path.exists(tar_path):
+            try:
+                os.remove(tar_path)
+            except Exception:
+                pass
+
+    if os.path.isfile(dest_ff):
+        _PREFERRED_FFMPEG["ffmpeg"] = dest_ff
+        if os.path.isfile(dest_fp):
+            _PREFERRED_FFMPEG["ffprobe"] = dest_fp
+        _GPU_CAPS_CACHE.clear()
+        return dest_ff, (dest_fp if os.path.isfile(dest_fp) else fp_cur)
+    return ff_cur, fp_cur
 
 
 def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
     """
     Probes GPU encoder & CUDA filter capabilities once per process and caches them:
-      - `encoder`, `gpuLabel`
+      - `encoder`, `gpuLabel`, `ffmpegBin`
       - `nvencPresetMode` ('p' for p1..p7 or 'legacy' for slow/hq/fast)
       - `nvencHasTuneHq`, `nvencHasSpatialAq`, `nvencHasTemporalAq`, `nvencHasLookahead`
-      - `hasOverlayCuda` (live 1-frame smoke test of `hwupload_cuda` + `overlay_cuda` -> `h264_nvenc`)
+      - `hasOverlayCuda`, `overlayCudaBaseFmt`, `overlayCudaOvlFmt`
+        (live 1-frame smoke test of `-init_hw_device cuda` + `hwupload_cuda` + `overlay_cuda` -> `h264_nvenc`)
     """
+    ffmpeg_bin, _ = resolve_best_ffmpeg(ffmpeg_bin, "ffprobe")
     cached = _GPU_CAPS_CACHE.get(ffmpeg_bin)
     if cached is not None:
         return cached
@@ -113,6 +240,7 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
         pass
 
     caps: Dict[str, Any] = {
+        "ffmpegBin": ffmpeg_bin,
         "encoder": "libx264",
         "gpuLabel": f"{gpu_name} (CPU x264)" if gpu_name else "Cloud CPU (x264)",
         "nvencPresetMode": "p",
@@ -121,6 +249,8 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
         "nvencHasTemporalAq": False,
         "nvencHasLookahead": False,
         "hasOverlayCuda": False,
+        "overlayCudaBaseFmt": "nv12",
+        "overlayCudaOvlFmt": "rgba",
     }
 
     if gpu_name and "h264_nvenc" in encoders_txt:
@@ -155,27 +285,36 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
                 caps["nvencHasLookahead"] = "-rc-lookahead" in nv_help
 
                 # Live 1-frame smoke test for full NVIDIA T4 GPU overlay_cuda -> h264_nvenc
-                try:
-                    cu_probe = subprocess.run(
-                        [
-                            ffmpeg_bin, "-hide_banner", "-loglevel", "error",
-                            "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
-                            "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.1",
-                            "-filter_complex",
-                            "[0:v]format=nv12,hwupload_cuda[b];[1:v]format=rgba,hwupload_cuda[o];"
-                            "[b][o]overlay_cuda=0:0:shortest=1[v]",
-                            "-map", "[v]",
-                            "-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "18", "-b:v", "0",
-                            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                            "-f", "null", "-",
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=8,
-                    )
-                    caps["hasOverlayCuda"] = cu_probe.returncode == 0
-                except Exception:
-                    caps["hasOverlayCuda"] = False
+                # Tests both direct RGBA overlay (FFmpeg 5.1+ BtbN) and YUVA420P fallback.
+                for base_fmt, ovl_fmt in (("nv12", "rgba"), ("yuv420p", "yuva420p"), ("nv12", "yuva420p")):
+                    try:
+                        cu_probe = subprocess.run(
+                            [
+                                ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                                "-init_hw_device", "cuda=cuda",
+                                "-filter_hw_device", "cuda",
+                                "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+                                "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.1",
+                                "-filter_complex",
+                                f"[0:v]format={base_fmt},hwupload_cuda[b];"
+                                f"[1:v]format={ovl_fmt},hwupload_cuda[o];"
+                                f"[b][o]overlay_cuda=0:0:shortest=1[v]",
+                                "-map", "[v]",
+                                "-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "18", "-b:v", "0",
+                                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                                "-f", "null", "-",
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=8,
+                        )
+                        if cu_probe.returncode == 0:
+                            caps["hasOverlayCuda"] = True
+                            caps["overlayCudaBaseFmt"] = base_fmt
+                            caps["overlayCudaOvlFmt"] = ovl_fmt
+                            break
+                    except Exception:
+                        continue
         except Exception:
             pass
     elif "h264_qsv" in encoders_txt and os.name == "nt":
@@ -2279,6 +2418,7 @@ def burn_manifest(
     duration_sec = max(0.5, float(manifest.get("durationMs") or 0) / 1000.0)
     dim_opacity = float(manifest.get("dimOpacity") if manifest.get("dimOpacity") is not None else 0.30)
 
+    ffmpeg_bin, ffprobe_bin = resolve_best_ffmpeg(ffmpeg_bin, ffprobe_bin)
     gpu_caps = detect_gpu_capabilities(ffmpeg_bin)
     encoder = str(gpu_caps["encoder"])
     gpu_label = str(gpu_caps["gpuLabel"])
@@ -2736,13 +2876,15 @@ def burn_manifest(
             else:
                 map_v = f"[{cur_v_label}]"
 
-            cmd_loc = [
-                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
+            cmd_loc = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning"]
+            if cuda_frames:
+                cmd_loc.extend(["-init_hw_device", "cuda=cuda", "-filter_hw_device", "cuda"])
+            cmd_loc.extend([
                 *ff_inputs,
                 "-filter_complex_threads", str(min(4, max(2, os.cpu_count() or 2))),
                 "-filter_complex", ";".join(f_parts),
                 "-map", map_v,
-            ]
+            ])
             if is_gif:
                 cmd_loc.extend(["-t", f"{duration_sec:.3f}", output_path])
             else:
@@ -2911,8 +3053,10 @@ def burn_manifest(
                         else:
                             f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
                     elif use_cuda_ovl:
-                        f_parts_full.append(f"[{cur_v_base}]format=nv12,hwupload_cuda[vbase_cu]")
-                        f_parts_full.append(f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda[vovl_cu]")
+                        base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "nv12")
+                        ovl_cu_fmt = str(gpu_caps.get("overlayCudaOvlFmt") or "rgba")
+                        f_parts_full.append(f"[{cur_v_base}]format={base_cu_fmt},hwupload_cuda[vbase_cu]")
+                        f_parts_full.append(f"[{pipe_input_idx}:v]format={ovl_cu_fmt},hwupload_cuda[vovl_cu]")
                         f_parts_full.append("[vbase_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
                         proc_holder["used_cuda_overlay"] = True
                     else:
@@ -2969,14 +3113,62 @@ def burn_manifest(
             report(0.10, f"Starting {engine_label} WYSIWYG Engine on {gpu_label}...")
             try:
                 if flutter_native_ready:
-                    fw_stats = stream_flutter_native_frames(
-                        manifest=web_manifest,
-                        asset_paths=flutter_assets,
-                        on_frame=_on_flutter_frame,
-                        on_progress=_on_flutter_progress,
-                        is_cancelled=is_cancelled,
-                        fallback_font_path=_find_fallback_sinhala_font() or "",
-                    )
+                    try:
+                        fw_stats = stream_flutter_native_frames(
+                            manifest=web_manifest,
+                            asset_paths=flutter_assets,
+                            on_frame=_on_flutter_frame,
+                            on_progress=_on_flutter_progress,
+                            is_cancelled=is_cancelled,
+                            fallback_font_path=_find_fallback_sinhala_font() or "",
+                        )
+                    except Exception as gpu_emb_err:
+                        # If GPU EGL embedder failed before writing a completed file,
+                        # automatically retry cleanly with native CPU `flutter_tester`
+                        # before ever dropping down to Pillow!
+                        if (
+                            (is_cancelled and is_cancelled())
+                            or "cancelled" in str(gpu_emb_err).lower()
+                            or os.environ.get("SINHALA_DISABLE_GPU_EMBEDDER") == "1"
+                        ):
+                            raise
+                        p_prev = proc_holder["proc"]
+                        if p_prev is not None:
+                            try:
+                                if p_prev.stdin:
+                                    p_prev.stdin.close()
+                            except Exception:
+                                pass
+                            try:
+                                p_prev.terminate()
+                                p_prev.wait(timeout=3)
+                            except Exception:
+                                try:
+                                    p_prev.kill()
+                                except Exception:
+                                    pass
+                        proc_holder["proc"] = None
+                        proc_holder["err_thread"] = None
+                        proc_holder["stderr"] = []
+                        proc_holder["broken"] = False
+                        proc_holder["used_cuda_overlay"] = False
+                        print(f"⚠️ GPU EGL embedder note ({gpu_emb_err}); retrying with CPU Skia flutter_tester...")
+                        prev_disable = os.environ.get("SINHALA_DISABLE_GPU_EMBEDDER")
+                        os.environ["SINHALA_DISABLE_GPU_EMBEDDER"] = "1"
+                        try:
+                            fw_stats = stream_flutter_native_frames(
+                                manifest=web_manifest,
+                                asset_paths=flutter_assets,
+                                on_frame=_on_flutter_frame,
+                                on_progress=_on_flutter_progress,
+                                is_cancelled=is_cancelled,
+                                fallback_font_path=_find_fallback_sinhala_font() or "",
+                            )
+                        finally:
+                            if prev_disable is None:
+                                os.environ.pop("SINHALA_DISABLE_GPU_EMBEDDER", None)
+                            else:
+                                os.environ["SINHALA_DISABLE_GPU_EMBEDDER"] = prev_disable
                 else:
                     fw_stats = stream_flutter_web_frames(
                         manifest=web_manifest,
@@ -3010,8 +3202,9 @@ def burn_manifest(
                 fw_stats["avgFps"] = avg_fps
                 print(
                     f"  ⚡ Cloud Render Stats: {fw_stats.get('frameWidth', width)}x{fw_stats.get('frameHeight', height)} "
-                    f"({quality_mode.upper()}) · {encoder}"
-                    f"{' + CUDA overlay' if proc_holder['used_cuda_overlay'] else ''} · "
+                    f"({quality_mode.upper()}) · {fw_stats.get('backend', engine_tag)}"
+                    f"{' (' + fw_stats.get('gpuRenderer', '') + ')' if fw_stats.get('gpuRenderer') else ''} · "
+                    f"{encoder}{' + CUDA overlay' if proc_holder['used_cuda_overlay'] else ''} · "
                     f"Skia unique={fw_stats.get('framesRendered', 0)}, "
                     f"cached={fw_stats.get('framesRepeated', 0)}, "
                     f"empty={fw_stats.get('framesEmpty', 0)} · "
