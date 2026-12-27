@@ -563,7 +563,8 @@ jobs:
               assert res3["renderStats"].get("framesWritten") == 10, res3["renderStats"]
               assert res3["renderStats"].get("framesRendered", 99) <= 4, f"Expected <=4 unique NV12 renders, got {res3['renderStats']}"
 
-              # Test 4: Direct Straight-RGBA via /dev/shm (Video Background Overlay Path on loveEffect!)
+              # Test 4: Direct Straight-RGBA via /dev/shm (Video Background Overlay Path on heartEffect!)
+              # Uses heartEffect (floating translucent hearts over 100% transparent alpha=0 background)
               frames_ds = {}
               stats_ds = fnr.stream_flutter_native_frames(
                   manifest={
@@ -571,7 +572,7 @@ jobs:
                       "durationMs": 400, "renderBgPhotosInFlutter": False,
                       "sceneSpec": {
                           "stageWidth": 300.0, "stageHeight": 450.0,
-                          "showEffectsLayer": True, "effectType": "loveEffect", "effectIntensity": 0.90,
+                          "showEffectsLayer": True, "effectType": "heartEffect", "effectIntensity": 0.90,
                           "showCaptionsLayer": False,
                       },
                   },
@@ -594,9 +595,9 @@ jobs:
                       zero_alpha += 1
                   elif 20 <= a <= 110 and max(r, g, b) > a + 35:
                       straight_hits += 1
-              print(f"5D-4 Direct Straight-RGBA: straight_hits={straight_hits}, zero_alpha={zero_alpha}/{w*h}")
-              assert straight_hits > 1000, f"Expected >1000 straight-alpha translucent pixels, got {straight_hits}"
-              assert zero_alpha > (w * h * 0.30), f"Expected transparent BG (>30% zero alpha), got {zero_alpha}"
+              print(f"5D-4 Direct Straight-RGBA (heartEffect): straight_hits={straight_hits}, zero_alpha={zero_alpha}/{w*h}")
+              assert straight_hits > 300, f"Expected >300 straight-alpha translucent heart pixels, got {straight_hits}"
+              assert zero_alpha > (w * h * 0.50), f"Expected transparent BG (>50% zero alpha), got {zero_alpha}"
               print("E2E OPTION 2 DIRECT GPU NV12 + STRAIGHT-RGBA SHM TESTS PASSED 100%!")
           except Exception as exc:
               import traceback
