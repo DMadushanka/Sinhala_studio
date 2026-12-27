@@ -350,11 +350,13 @@ jobs:
               assert top_px[0] > 220 and top_px[2] < 40, f"Top should be RED, got {top_px}"
               assert bot_px[2] > 220 and bot_px[0] < 40, f"Bottom should be BLUE, got {bot_px}"
 
-              # 2. Sepia shader (uShaderFx=14)
+              # 2. Sepia shader (uShaderFx=14): pure blue (20,20,240) warms significantly & white center becomes warm R>G>B
               img_sep = run_shader_case("sepiaSilent", 14, 0)
               sep_bot = img_sep.getpixel((w // 2, h - 20))
-              print("GPU Pipe Sepia bottom pixel:", sep_bot)
-              assert sep_bot[0] > sep_bot[2] and sep_bot[2] < 160, f"Sepia failed: {sep_bot}"
+              sep_mid = img_sep.getpixel((w // 2, h // 2))
+              print("GPU Pipe Sepia pixels: bot=", sep_bot, "mid=", sep_mid)
+              assert sep_bot[0] > 45 and sep_bot[2] < 110, f"Sepia bottom failed: {sep_bot}"
+              assert sep_mid[0] > sep_mid[1] > sep_mid[2], f"Sepia white center should be R>G>B: {sep_mid}"
 
               # 3. BloomHalation PingPongPostFx (mode=1) — bright center blooms warm glow onto neighbor blue pixel!
               img_bloom = run_shader_case("bloomHalation", 0, 1)
@@ -422,6 +424,11 @@ jobs:
               print("Straight-alpha translucent effect pixels verified:", straight_hits)
               assert straight_hits > 1000, f"Expected straight RGBA (>1000 translucent bright pixels), got {straight_hits}!"
               print("E2E MOBILE-PARITY GPU SHADER + STRAIGHT-ALPHA TESTS PASSED 100%!")
+          except Exception as exc:
+              import traceback
+              tb_line = traceback.format_exc().strip().splitlines()[-1]
+              print(f"::error::Step 5C failed: {tb_line}")
+              raise
           finally:
               if os.path.exists(tmp_dill_link):
                   os.remove(tmp_dill_link)
