@@ -1221,13 +1221,55 @@ def _ensure_colab_native_skia_ready(
         sys.path.insert(0, wdir)
     bust = int(time.time())
 
+    def _download_with_retry(url: str, dest: str, attempts: int = 4) -> None:
+        last_err: Optional[Exception] = None
+        for att in range(attempts):
+            tmp = f"{dest}.tmp"
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"}
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp, open(tmp, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+                if os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
+                    os.replace(tmp, dest)
+                    return
+                raise RuntimeError("Empty response body")
+            except Exception as err:
+                last_err = err
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+                if att + 1 < attempts:
+                    time.sleep(1.5 * (att + 1))
+        if last_err is not None:
+            raise last_err
+
     try:
+        # Refresh helper scripts ONLY if missing or older than 30s (notebook just fetched them!)
+        # Isolated in its own try/except so a transient GitHub 503 NEVER skips T4 GPU EGL setup!
         for fname in ("flutter_native_renderer.py", "burner.py"):
             dest = os.path.join(wdir, fname)
-            urllib.request.urlretrieve(
-                f"{repo_raw_base.rstrip('/')}/{fname}?t={bust}",
-                dest,
+            recently_fetched = (
+                os.path.isfile(dest)
+                and os.path.getsize(dest) > 1024
+                and (time.time() - os.path.getmtime(dest)) < 30.0
             )
+            if recently_fetched:
+                continue
+            try:
+                _download_with_retry(
+                    f"{repo_raw_base.rstrip('/')}/{fname}?t={bust}",
+                    dest,
+                    attempts=4,
+                )
+            except Exception as dl_err:
+                if os.path.isfile(dest) and os.path.getsize(dest) > 1024:
+                    print(f"ℹ️ Using already-downloaded {fname} (GitHub CDN busy: {dl_err})")
+                else:
+                    raise
 
         if sys.platform.startswith("linux"):
             # Ensure Sinhala fonts & EGL libs exist (run apt-get update only if Sinhala font missing)

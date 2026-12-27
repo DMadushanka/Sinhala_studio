@@ -226,12 +226,25 @@ def ensure_linux_gpu_embedder(
             need_bin = False
     if need_bin:
         tmp_bin = bin_path + ".tmp"
-        req = urllib.request.Request(
-            f"{gpu_bin_url}?t={bust}",
-            headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"},
-        )
-        with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_bin, "wb") as out:
-            shutil.copyfileobj(resp, out)
+        last_dl_err: Optional[Exception] = None
+        for att in range(4):
+            try:
+                req = urllib.request.Request(
+                    f"{gpu_bin_url}?t={bust}",
+                    headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_bin, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+                last_dl_err = None
+                break
+            except Exception as err:
+                last_dl_err = err
+                if att < 3:
+                    time.sleep(1.5 * (att + 1))
+        if last_dl_err is not None:
+            if os.path.exists(tmp_bin):
+                os.remove(tmp_bin)
+            raise last_dl_err
         if want_bin_sha and _sha256_file(tmp_bin) != want_bin_sha:
             os.remove(tmp_bin)
             raise RuntimeError("SHA-256 mismatch on downloaded sinhala_gpu_embedder")
@@ -463,9 +476,21 @@ def download_cloud_renderer_dill(
     try:
         meta_url = f"{rel_base}/skia_kernel_meta.json?t={bust}"
         meta_path = os.path.join(base_dir, "skia_kernel_meta.json")
-        req = urllib.request.Request(meta_url, headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"})
-        with urllib.request.urlopen(req, timeout=25) as r:
-            meta_bytes = r.read()
+        meta_bytes = b""
+        last_meta_err: Optional[Exception] = None
+        for att in range(4):
+            try:
+                req = urllib.request.Request(meta_url, headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"})
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    meta_bytes = r.read()
+                last_meta_err = None
+                break
+            except Exception as err:
+                last_meta_err = err
+                if att < 3:
+                    time.sleep(1.5 * (att + 1))
+        if last_meta_err is not None:
+            raise last_meta_err
         meta = json.loads(meta_bytes.decode("utf-8"))
         with open(meta_path, "wb") as mf:
             mf.write(meta_bytes)
@@ -479,9 +504,22 @@ def download_cloud_renderer_dill(
                 return target_xz
 
         tmp_xz = target_xz + ".tmp"
-        req_k = urllib.request.Request(f"{kernel_url}?t={bust}", headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"})
-        with urllib.request.urlopen(req_k, timeout=90) as rk, open(tmp_xz, "wb") as out:
-            shutil.copyfileobj(rk, out, length=1024 * 1024)
+        last_k_err: Optional[Exception] = None
+        for att in range(4):
+            try:
+                req_k = urllib.request.Request(f"{kernel_url}?t={bust}", headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"})
+                with urllib.request.urlopen(req_k, timeout=90) as rk, open(tmp_xz, "wb") as out:
+                    shutil.copyfileobj(rk, out, length=1024 * 1024)
+                last_k_err = None
+                break
+            except Exception as err:
+                last_k_err = err
+                if att < 3:
+                    time.sleep(2.0 * (att + 1))
+        if last_k_err is not None:
+            if os.path.exists(tmp_xz):
+                os.remove(tmp_xz)
+            raise last_k_err
         if want_sha and _sha256_file(tmp_xz) != want_sha:
             os.remove(tmp_xz)
             raise RuntimeError("SHA-256 mismatch on downloaded cloud_renderer.dill.xz")
