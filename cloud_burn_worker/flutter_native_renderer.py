@@ -21,6 +21,7 @@ import hashlib
 import json
 import lzma
 import math
+import mmap
 import os
 import queue
 import shutil
@@ -52,6 +53,8 @@ _MSG_ERROR = 4
 _MSG_EMPTY = 5
 _MSG_CHECK_KEY = 6
 _MSG_FRAME_KEYED = 7
+_MSG_SHM_FRAME = 8
+_MSG_SHM_FRAME_KEYED = 9
 
 _ACK_OK = b"\x00"
 _ACK_CANCEL = b"\x01"
@@ -646,11 +649,20 @@ def stream_flutter_native_frames(
     num_workers: Optional[int] = None,
     fallback_font_path: str = "",
     startup_timeout_sec: float = 60.0,
+    direct_mode: str = "",
+    direct_bg_slides_path: str = "",
+    direct_fx_frames_path: str = "",
+    direct_dynamic_bg: bool = False,
+    direct_slide_count: int = 1,
 ) -> Dict[str, Any]:
     """
-    Launches 1..4 parallel headless `flutter_tester` (Native C++ Skia) workers
-    and streams every deterministic RGBA frame strictly in order `0 .. N-1`
-    directly to `on_frame(frame_idx, width, height, raw_rgba_bytes)`.
+    Launches 1..4 parallel headless `sinhala_gpu_embedder` (T4 GPU EGL) or
+    `flutter_tester` (Native C++ Skia) workers and streams every deterministic
+    frame strictly in order `0 .. N-1` directly to `on_frame(frame_idx, w, h, raw_bytes)`.
+
+    When `direct_mode` is `"nv12"` or `"straight_rgba"` and the GPU EGL embedder is
+    active, frames are captured straight out of Flutter's GPU OpenGL ES FBO (bypassing
+    Dart `toImage()` + CPU `toByteData()` + 8.3 MB TCP copies!) via POSIX `/dev/shm`.
     """
     # Prefer TRUE Hardware GPU EGL Embedder (`sinhala_gpu_embedder` -> NVIDIA Tesla T4 OpenGL ES 3.0!)
     # and automatically fall back to `flutter_tester` if HW GPU EGL is unavailable.
@@ -724,7 +736,41 @@ def stream_flutter_native_frames(
     fallback_out_w = int(manifest.get("webRenderWidth") or manifest.get("width") or 1080)
     orig_w = max(1, int(manifest.get("width") or fallback_out_w))
     orig_h = max(1, int(manifest.get("height") or 1920))
-    fallback_out_h = max(2, int(round(fallback_out_w * (orig_h / float(orig_w)))))
+    fallback_out_h = max(2, int(round(fallback_out_w * (orig_h / float(orig_w)) / 2.0)) * 2)
+
+    req_direct = str(direct_mode or "").strip().lower()
+    use_direct_capture = bool(
+        use_gpu_embedder
+        and req_direct in ("nv12", "straight_rgba")
+        and (req_direct != "nv12" or (fallback_out_w % 4 == 0 and fallback_out_h % 2 == 0))
+    )
+    active_direct_mode = req_direct if use_direct_capture else ""
+    shm_path = ""
+    shm_fd = -1
+    shm_mm: Optional[mmap.mmap] = None
+    shm_slot_bytes = 0
+    direct_pixel_ratio = 1.0
+    if use_direct_capture:
+        scene_m = manifest.get("sceneSpec") or {}
+        stage_w = max(100.0, min(2000.0, float(scene_m.get("stageWidth") or 300.0)))
+        direct_pixel_ratio = fallback_out_w / stage_w
+        shm_slot_bytes = (
+            (fallback_out_w * fallback_out_h * 3) // 2
+            if active_direct_mode == "nv12"
+            else (fallback_out_w * fallback_out_h * 4)
+        )
+        shm_dir = (
+            "/dev/shm"
+            if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK))
+            else work_tmp
+        )
+        shm_path = os.path.join(
+            shm_dir, f"ss_direct_{os.getpid()}_{int(time.time() * 1000)}.bin"
+        )
+        shm_total = shm_slot_bytes * workers
+        shm_fd = os.open(shm_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        os.ftruncate(shm_fd, shm_total)
+        shm_mm = mmap.mmap(shm_fd, shm_total, access=mmap.ACCESS_READ)
 
     state: Dict[str, Any] = {
         "frames_received": 0,
@@ -739,8 +785,8 @@ def stream_flutter_native_frames(
         "empty_buf": None,
         "flush_active": False,
         "workers_done": set(),
-        "frame_w": 0,
-        "frame_h": 0,
+        "frame_w": fallback_out_w if use_direct_capture else 0,
+        "frame_h": fallback_out_h if use_direct_capture else 0,
         "last_activity": time.time(),
         "error": None,
         "total_frames": expected_total,
@@ -818,11 +864,13 @@ def stream_flutter_native_frames(
                     if on_progress and (nxt % 6 == 0 or nxt == tot - 1):
                         frac = (nxt + 1) / float(max(1, tot))
                         fps_now = (nxt + 1) / max(0.2, time.time() - t_stream_start)
-                        mode_tag = (
-                            f"GPU Skia ({gpu_renderer_label.split('/')[0].strip()})"
-                            if use_gpu_embedder
-                            else "Flutter Skia Render"
-                        )
+                        if use_direct_capture:
+                            dm_tag = "NV12" if active_direct_mode == "nv12" else "RGBA"
+                            mode_tag = f"Direct GPU {dm_tag} ({gpu_renderer_label.split('/')[0].strip()})"
+                        elif use_gpu_embedder:
+                            mode_tag = f"GPU Skia ({gpu_renderer_label.split('/')[0].strip()})"
+                        else:
+                            mode_tag = "Flutter Skia Render"
                         on_progress(
                             frac,
                             f"{mode_tag}: {int(frac * 100)}% ({nxt + 1}/{tot} · {fps_now:.1f} fps)",
@@ -909,6 +957,58 @@ def stream_flutter_native_frames(
                         _put_key_cache_locked(key_str, frame_tuple)
                         state["in_flight_keys"].pop(key_str, None)
                         # Wake any sibling worker waiting on this exact key BEFORE waiting on buffer slot!
+                        cond.notify_all()
+                        if not _wait_buffer_slot_locked(fidx):
+                            try:
+                                conn.sendall(_ACK_CANCEL)
+                            except Exception:
+                                pass
+                            break
+                        state["last_by_worker"][wid] = frame_tuple
+                        state["frames_received"] += 1
+                        state["pending_frames"][fidx] = frame_tuple
+                        _flush_ordered_locked()
+                    conn.sendall(_ACK_OK)
+
+                elif mtype == _MSG_SHM_FRAME:
+                    if shm_mm is None or len(payload) < 4:
+                        raise ValueError("Received SHM frame when Direct Capture SHM is inactive")
+                    slot_idx = struct.unpack(">I", payload[:4])[0]
+                    if slot_idx >= workers:
+                        raise ValueError(f"Invalid SHM slot {slot_idx} >= {workers}")
+                    off = slot_idx * shm_slot_bytes
+                    raw_frame = bytes(shm_mm[off : off + shm_slot_bytes])
+                    frame_tuple = (fw, fh, raw_frame)
+                    with cond:
+                        if not _wait_buffer_slot_locked(fidx):
+                            try:
+                                conn.sendall(_ACK_CANCEL)
+                            except Exception:
+                                pass
+                            break
+                        state["frame_w"] = fw
+                        state["frame_h"] = fh
+                        state["last_by_worker"][wid] = frame_tuple
+                        state["frames_received"] += 1
+                        state["pending_frames"][fidx] = frame_tuple
+                        _flush_ordered_locked()
+                    conn.sendall(_ACK_OK)
+
+                elif mtype == _MSG_SHM_FRAME_KEYED:
+                    if shm_mm is None or len(payload) < 6:
+                        raise ValueError("Truncated keyed SHM frame payload")
+                    slot_idx, klen = struct.unpack(">IH", payload[:6])
+                    if slot_idx >= workers or len(payload) < 6 + klen:
+                        raise ValueError(f"Invalid keyed SHM slot/key ({slot_idx}, {klen})")
+                    key_str = bytes(payload[6 : 6 + klen]).decode("utf-8", errors="replace")
+                    off = slot_idx * shm_slot_bytes
+                    raw_frame = bytes(shm_mm[off : off + shm_slot_bytes])
+                    frame_tuple = (fw, fh, raw_frame)
+                    with cond:
+                        state["frame_w"] = fw
+                        state["frame_h"] = fh
+                        _put_key_cache_locked(key_str, frame_tuple)
+                        state["in_flight_keys"].pop(key_str, None)
                         cond.notify_all()
                         if not _wait_buffer_slot_locked(fidx):
                             try:
@@ -1072,6 +1172,13 @@ def stream_flutter_native_frames(
         env["SINHALA_WORKER_ID"] = str(wi)
         if use_gpu_embedder:
             env["SINHALA_GPU_EMBEDDER"] = "1"
+        if use_direct_capture:
+            env["SINHALA_DIRECT_MODE"] = active_direct_mode
+            env["SINHALA_DIRECT_W"] = str(fallback_out_w)
+            env["SINHALA_DIRECT_H"] = str(fallback_out_h)
+            env["SINHALA_DIRECT_HAS_BG_SLIDES"] = "1" if direct_bg_slides_path else "0"
+            env["SINHALA_DIRECT_DYNAMIC_BG"] = "1" if direct_dynamic_bg else "0"
+            env["SINHALA_DIRECT_SLIDE_COUNT"] = str(max(1, int(direct_slide_count)))
         if fallback_font_path:
             env["SINHALA_FALLBACK_FONT"] = fallback_font_path
         if sys.platform.startswith("linux"):
@@ -1079,13 +1186,31 @@ def stream_flutter_native_frames(
             env["LD_LIBRARY_PATH"] = f"{engine_dir}:{prev_ld}" if prev_ld else engine_dir
 
         if use_gpu_embedder:
-            cmd = [
-                tester_bin,
-                f"--assets-dir={gpu_assets_dir}",
-                f"--icu-data={icudtl_path}",
-                "--width=32",
-                "--height=32",
-            ]
+            if use_direct_capture:
+                cmd = [
+                    tester_bin,
+                    f"--assets-dir={gpu_assets_dir}",
+                    f"--icu-data={icudtl_path}",
+                    f"--width={fallback_out_w}",
+                    f"--height={fallback_out_h}",
+                    f"--pixel-ratio={direct_pixel_ratio:.8f}",
+                    f"--direct-mode={active_direct_mode}",
+                    f"--shm-path={shm_path}",
+                    f"--shm-slots={workers}",
+                    f"--total-frames={expected_total}",
+                ]
+                if direct_fx_frames_path:
+                    cmd.append(f"--fx-frames={direct_fx_frames_path}")
+                if direct_bg_slides_path:
+                    cmd.append(f"--bg-slides={direct_bg_slides_path}")
+            else:
+                cmd = [
+                    tester_bin,
+                    f"--assets-dir={gpu_assets_dir}",
+                    f"--icu-data={icudtl_path}",
+                    "--width=32",
+                    "--height=32",
+                ]
             if allow_sw_embed:
                 cmd.append("--allow-sw-gpu")
         else:
@@ -1170,6 +1295,7 @@ def stream_flutter_native_frames(
                 "workers": workers,
                 "backend": "nvidia_t4_egl_skia" if use_gpu_embedder else "native_skia_cpp",
                 "gpuRenderer": gpu_renderer_label,
+                "directMode": active_direct_mode,
             }
     finally:
         done_event.set()
@@ -1203,4 +1329,19 @@ def stream_flutter_native_frames(
                     p.kill()
                 except Exception:
                     pass
+        if shm_mm is not None:
+            try:
+                shm_mm.close()
+            except Exception:
+                pass
+        if shm_fd >= 0:
+            try:
+                os.close(shm_fd)
+            except Exception:
+                pass
+        if shm_path and os.path.exists(shm_path):
+            try:
+                os.unlink(shm_path)
+            except OSError:
+                pass
         shutil.rmtree(work_tmp, ignore_errors=True)

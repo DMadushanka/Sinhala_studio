@@ -435,6 +435,180 @@ jobs:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
 
+          # 5D. Option 2 Direct GPU FBO Capture + On-GPU Composite/Shaders/NV12 + Straight-RGBA SHM Pixel E2E Tests!
+          python3 - <<PY
+          import os, shutil, subprocess, sys, tempfile
+          from PIL import Image
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "cloud_burn_worker"))
+          import burner, flutter_native_renderer as fnr
+
+          os.environ["SINHALA_GPU_EMBEDDER_BIN"] = "/tmp/embedder_sdk/sinhala_gpu_embedder"
+          os.environ["SINHALA_ALLOW_SW_GPU_EMBEDDER"] = "1"
+          fnr._GPU_EMBEDDER_PROBE_CACHE.clear()
+
+          tmp = tempfile.mkdtemp(prefix="ci_direct_cap_")
+          tmp_dill_link = os.path.join(os.environ["GITHUB_WORKSPACE"], "cloud_burn_worker", "cloud_renderer.dill")
+          shutil.copy2("/tmp/cloud_renderer.dill", tmp_dill_link)
+          try:
+              w, h = 320, 480
+              im = Image.new("RGBA", (w, h), (20, 20, 240, 255))
+              px = im.load()
+              for y in range(h // 2):
+                  for x in range(w):
+                      px[x, y] = (240, 20, 20, 255)
+              for y in range(h // 2 - 20, h // 2 + 20):
+                  for x in range(w // 2 - 20, w // 2 + 20):
+                      px[x, y] = (255, 255, 255, 255)
+              bg_png = os.path.join(tmp, "bg.png")
+              im.convert("RGB").save(bg_png)
+
+              def decode_frame_png(mp4_path, tag):
+                  out_png = os.path.join(tmp, f"dec_{tag}.png")
+                  subprocess.run([
+                      "ffmpeg", "-y", "-loglevel", "error", "-i", mp4_path,
+                      "-vf", "select=eq(n\\,2)", "-vframes", "1", out_png,
+                  ], check=True)
+                  return Image.open(out_png).convert("RGB")
+
+              # Test 1: Direct NV12 + On-GPU BloomHalation + TealOrange + Flutter Yellow Caption (2 workers!)
+              out1 = os.path.join(tmp, "direct_nv12_bloom.mp4")
+              m1 = {
+                  "format": "mp4", "mode": "audio_visuals", "width": w, "height": h,
+                  "targetFps": 10, "qualityMode": "high", "durationMs": 600,
+                  "imageAssetKeys": ["img0"], "dimOpacity": 0.10,
+                  "colorGrade": {"colorWheelPreset": "tealOrange", "vignette": 0.25},
+                  "sceneSpec": {
+                      "stageWidth": 300.0, "stageHeight": 450.0,
+                      "showEffectsLayer": True, "effectType": "bloomHalation", "effectIntensity": 0.85,
+                      "showCaptionsLayer": True, "captionRelativeX": 0.5, "captionRelativeY": 0.82,
+                      "captionStyle": {
+                          "fontFamily": "Noto Sans Sinhala", "fontSize": 32.0,
+                          "textColorArgb": 0xFFFBE35F, "strokeColorArgb": 0xFF000000, "strokeWidth": 3.0,
+                          "showBackgroundBox": True, "backgroundColorArgb": 0xEE111827, "backgroundOpacity": 0.90,
+                          "animationType": "none", "animationPattern": "bySentence",
+                      },
+                      "segments": [{"id": 1, "start": 0.0, "end": 0.6, "text": "DIRECT NV12"}],
+                  },
+              }
+              res1 = burner.burn_manifest(m1, {"img0": bg_png}, out1)
+              print("5D-1 Direct NV12+Bloom result:", res1["renderStats"])
+              assert res1["renderStats"].get("directMode") == "nv12", res1["renderStats"]
+              dec1 = decode_frame_png(out1, "nv12_bloom")
+              top1 = dec1.getpixel((w // 2, 20))
+              bot1 = dec1.getpixel((w // 2, h - 14))
+              bloom1 = dec1.getpixel((w // 2, h // 2 + 28))
+              yellow_hits1 = sum(
+                  1 for yy in range(int(h * 0.65), h) for xx in range(w)
+                  if (lambda c: c[0] > 180 and c[1] > 160 and c[2] < 130)(dec1.getpixel((xx, yy)))
+              )
+              print(f"5D-1 decoded pixels: top={top1}, bot={bot1}, bloom={bloom1}, yellow_hits={yellow_hits1}")
+              assert top1[0] > 150 and top1[2] < 100, f"5D-1 Top not upright RED: {top1}"
+              assert bot1[2] > 120 and bot1[0] < 100, f"5D-1 Bottom not upright BLUE: {bot1}"
+              assert bloom1[0] > 30, f"5D-1 BloomHalation missing: {bloom1}"
+              assert yellow_hits1 > 180, f"5D-1 Yellow caption missing in lower half: {yellow_hits1}"
+
+              # Test 2: Direct NV12 with Flutter-rendered photo (`bgPhotoStyle=neonGlow` -> FORCE_FLUTTER_OPAQUE flags=2)
+              out2 = os.path.join(tmp, "direct_nv12_flutter_bg.mp4")
+              m2 = {
+                  "format": "mp4", "mode": "audio_visuals", "width": w, "height": h,
+                  "targetFps": 10, "qualityMode": "high", "durationMs": 500,
+                  "imageAssetKeys": ["img0"], "dimOpacity": 0.10,
+                  "sceneSpec": {
+                      "stageWidth": 300.0, "stageHeight": 450.0,
+                      "bgPhotoStyle": "neonGlow", "bgPhotoStyleColorArgb": 0xFF00FF88,
+                      "showEffectsLayer": False,
+                      "showCaptionsLayer": True, "captionRelativeX": 0.5, "captionRelativeY": 0.82,
+                      "captionStyle": {
+                          "fontFamily": "Noto Sans Sinhala", "fontSize": 30.0,
+                          "textColorArgb": 0xFFFBE35F, "strokeColorArgb": 0xFF000000, "strokeWidth": 3.0,
+                          "animationType": "none", "animationPattern": "bySentence",
+                      },
+                      "segments": [{"id": 1, "start": 0.0, "end": 0.5, "text": "FLUTTER BG"}],
+                  },
+              }
+              res2 = burner.burn_manifest(m2, {"img0": bg_png}, out2)
+              print("5D-2 Direct NV12 Flutter-BG result:", res2["renderStats"])
+              assert res2["renderStats"].get("directMode") == "nv12", res2["renderStats"]
+              dec2 = decode_frame_png(out2, "nv12_fbg")
+              top2 = dec2.getpixel((w // 2, 24))
+              yellow_hits2 = sum(
+                  1 for yy in range(int(h * 0.65), h) for xx in range(w)
+                  if (lambda c: c[0] > 180 and c[1] > 160 and c[2] < 130)(dec2.getpixel((xx, yy)))
+              )
+              print(f"5D-2 decoded pixels: top={top2}, yellow_hits={yellow_hits2}")
+              assert top2[0] > 150 and top2[2] < 100, f"5D-2 Top not upright RED: {top2}"
+              assert yellow_hits2 > 150, f"5D-2 Yellow caption missing: {yellow_hits2}"
+
+              # Test 3: Direct NV12 Static-BG Cross-Worker Cache & Empty-BG Skip (10 frames, 2 workers -> <=4 renders!)
+              out3 = os.path.join(tmp, "direct_nv12_static_cache.mp4")
+              m3 = {
+                  "format": "mp4", "mode": "audio_visuals", "width": w, "height": h,
+                  "targetFps": 10, "qualityMode": "high", "durationMs": 1000,
+                  "imageAssetKeys": ["img0"], "dimOpacity": 0.15,
+                  "sceneSpec": {
+                      "stageWidth": 300.0, "stageHeight": 450.0,
+                      "showEffectsLayer": False,
+                      "showCaptionsLayer": True, "captionRelativeX": 0.5, "captionRelativeY": 0.82,
+                      "captionStyle": {
+                          "fontFamily": "Noto Sans Sinhala", "fontSize": 30.0,
+                          "textColorArgb": 0xFFFBE35F, "strokeColorArgb": 0xFF000000, "strokeWidth": 3.0,
+                          "animationType": "none", "animationPattern": "bySentence",
+                      },
+                      "segments": [{"id": 1, "start": 0.0, "end": 0.5, "text": "CACHED NV12"}],
+                  },
+              }
+              res3 = burner.burn_manifest(m3, {"img0": bg_png}, out3)
+              print("5D-3 Direct NV12 Static Cache result:", res3["renderStats"])
+              assert res3["renderStats"].get("directMode") == "nv12", res3["renderStats"]
+              assert res3["renderStats"].get("framesWritten") == 10, res3["renderStats"]
+              assert res3["renderStats"].get("framesRendered", 99) <= 4, f"Expected <=4 unique NV12 renders, got {res3['renderStats']}"
+
+              # Test 4: Direct Straight-RGBA via /dev/shm (Video Background Overlay Path on loveEffect!)
+              frames_ds = {}
+              stats_ds = fnr.stream_flutter_native_frames(
+                  manifest={
+                      "width": w, "height": h, "webRenderWidth": w, "webRenderFps": 10,
+                      "durationMs": 400, "renderBgPhotosInFlutter": False,
+                      "sceneSpec": {
+                          "stageWidth": 300.0, "stageHeight": 450.0,
+                          "showEffectsLayer": True, "effectType": "loveEffect", "effectIntensity": 0.90,
+                          "showCaptionsLayer": False,
+                      },
+                  },
+                  asset_paths={},
+                  on_frame=lambda idx, fw, fh, data: frames_ds.__setitem__(idx, (fw, fh, bytes(data))),
+                  worker_dir="/tmp/embedder_sdk",
+                  num_workers=2,
+                  fallback_font_path="/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                  direct_mode="straight_rgba",
+              )
+              print("5D-4 Direct Straight-RGBA SHM stats:", stats_ds)
+              assert stats_ds.get("directMode") == "straight_rgba", stats_ds
+              assert stats_ds.get("framesWritten") == 4, stats_ds
+              _, _, raw_ds = frames_ds[0]
+              straight_hits = 0
+              zero_alpha = 0
+              for i in range(0, len(raw_ds), 4):
+                  r, g, b, a = raw_ds[i], raw_ds[i+1], raw_ds[i+2], raw_ds[i+3]
+                  if a == 0:
+                      zero_alpha += 1
+                  elif 20 <= a <= 110 and max(r, g, b) > a + 35:
+                      straight_hits += 1
+              print(f"5D-4 Direct Straight-RGBA: straight_hits={straight_hits}, zero_alpha={zero_alpha}/{w*h}")
+              assert straight_hits > 1000, f"Expected >1000 straight-alpha translucent pixels, got {straight_hits}"
+              assert zero_alpha > (w * h * 0.30), f"Expected transparent BG (>30% zero alpha), got {zero_alpha}"
+              print("E2E OPTION 2 DIRECT GPU NV12 + STRAIGHT-RGBA SHM TESTS PASSED 100%!")
+          except Exception as exc:
+              import traceback
+              tb_line = traceback.format_exc().strip().splitlines()[-1]
+              print(f"::error::Step 5D failed: {tb_line}")
+              raise
+          finally:
+              if os.path.exists(tmp_dill_link):
+                  os.remove(tmp_dill_link)
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
           # 6. Compress cloud_renderer.dill.xz & write skia_kernel_meta.json
           xz -6 -T0 -c /tmp/cloud_renderer.dill > /tmp/cloud_renderer.dill.xz
           SHA256="$(sha256sum /tmp/cloud_renderer.dill.xz | awk '{print $1}')"

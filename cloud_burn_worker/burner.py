@@ -3265,19 +3265,27 @@ def burn_manifest(
         or turbo_bg_eval.has_dynamic_shader_or_grade
     )
 
-    gpu_shader_bin = ""
+    gpu_embedder_bin = ""
     gpu_shader_allow_sw = os.environ.get("SINHALA_ALLOW_SW_GPU_EMBEDDER", "").strip() == "1"
     if (
-        needs_gpu_shader_pass
-        and sys.platform.startswith("linux")
-        and os.environ.get("SINHALA_DISABLE_GPU_SHADER_PIPE", "").strip() != "1"
+        sys.platform.startswith("linux")
+        and os.environ.get("SINHALA_DISABLE_GPU_EMBEDDER", "").strip() != "1"
     ):
         try:
             gprobe = probe_gpu_embedder()
             if gprobe.get("available") and (gprobe.get("hwGpu") or gpu_shader_allow_sw):
-                gpu_shader_bin = str(gprobe.get("binPath") or "")
+                gpu_embedder_bin = str(gprobe.get("binPath") or "")
         except Exception:
-            gpu_shader_bin = ""
+            gpu_embedder_bin = ""
+
+    gpu_shader_bin = (
+        gpu_embedder_bin
+        if (
+            needs_gpu_shader_pass
+            and os.environ.get("SINHALA_DISABLE_GPU_SHADER_PIPE", "").strip() != "1"
+        )
+        else ""
+    )
 
     # Photo effects/styles or CapCut BlendMode overlays on Audio+Photo render inside Flutter Skia
     # so BlendMode & PhotoBackdropFxWrapper composite directly over the real photo.
@@ -3287,7 +3295,7 @@ def burn_manifest(
         or has_blended_overlay_media
     )
 
-    use_gpu_shader_pipe = (
+    fallback_use_gpu_shader_pipe = (
         bool(gpu_shader_bin)
         and needs_gpu_shader_pass
         and (has_base_video or bool(pip_items) or (not needs_flutter_bg_photo))
@@ -3300,14 +3308,12 @@ def burn_manifest(
         or float(color_grade.get("grain") or 0.0) > 0.02
         or turbo_bg_eval.has_dynamic_shader_or_grade
     )
-    # When GPU Shader Pipe is active, it handles BG photos/videos + 25 GLSL shaders + 8 PostFX
-    # + 16-param Color Grade + bgPhotoAnimation on the T4 GPU identically to Mobile!
-    render_bg_photos_in_flutter = (
+    fallback_render_bg_photos_in_flutter = (
         use_flutter_engine
         and bool(image_paths)
         and not has_base_video
         and not pip_items
-        and (not use_gpu_shader_pipe)
+        and (not fallback_use_gpu_shader_pipe)
         and has_custom_bg_photo_fx
     )
     render_bg_photos_in_pillow = (
@@ -3320,7 +3326,62 @@ def burn_manifest(
         )
     )
 
-    if use_gpu_shader_pipe:
+    # Compute target Flutter render resolution upfront so Direct GPU FBO Capture can
+    # match the exact encoder dimensions (1080p for High/Ultra, 0 CPU upscale!).
+    if "webRenderWidth" in manifest:
+        planned_web_w = int(manifest["webRenderWidth"])
+    else:
+        short_side = min(width, height)
+        max_short = 1080 if quality_mode in ("ultra", "high") else 720
+        if short_side > max_short:
+            planned_web_w = max(160, int(round(width * (max_short / float(short_side)) / 2.0)) * 2)
+        else:
+            planned_web_w = width
+    planned_web_h = max(2, int(round(planned_web_w * (height / float(max(1, width))) / 2.0)) * 2)
+
+    direct_capture_eligible = (
+        flutter_native_ready
+        and bool(gpu_embedder_bin)
+        and (not is_gif)
+        and (planned_web_w, planned_web_h) == (width, height)
+        and os.environ.get("SINHALA_DISABLE_DIRECT_CAPTURE", "").strip() != "1"
+    )
+    planned_direct_mode = ""
+    planned_direct_uses_bg_slides = False
+    planned_direct_render_bg_in_flutter = False
+    if direct_capture_eligible:
+        if (not has_base_video) and (not pip_items) and (width % 4 == 0) and (height % 2 == 0):
+            planned_direct_mode = "nv12"
+            if needs_flutter_bg_photo and bool(image_paths):
+                planned_direct_uses_bg_slides = False
+                planned_direct_render_bg_in_flutter = True
+            else:
+                planned_direct_uses_bg_slides = True
+                planned_direct_render_bg_in_flutter = False
+        else:
+            planned_direct_mode = "straight_rgba"
+
+    direct_dynamic_bg = bool(
+        base_shader_fx_code > 0
+        or base_post_fx_mode > 0
+        or (bg_photo_anim not in ("", "none") and bool(image_paths))
+        or float(color_grade.get("grain") or 0.0) > 0.01
+        or turbo_bg_eval.has_dynamic_shader_or_grade
+    )
+
+    if planned_direct_mode == "nv12":
+        print(
+            f"  ⚡ Direct T4 GPU NV12 Pipeline ACTIVE ({width}x{height} · "
+            f"{'On-GPU BG+Shaders+Composite+BT.709 NV12' if planned_direct_uses_bg_slides else 'Flutter Photo+BlendMode -> GPU BT.709 NV12'} · "
+            f"dynamicBG={'YES' if direct_dynamic_bg else 'NO'})",
+            flush=True,
+        )
+    elif planned_direct_mode == "straight_rgba":
+        print(
+            f"  ⚡ Direct T4 GPU Straight-RGBA SHM Pipeline ACTIVE ({width}x{height})",
+            flush=True,
+        )
+    if fallback_use_gpu_shader_pipe and planned_direct_mode != "nv12":
         print(
             f"  🎨 Mobile-Parity GPU Shader Pipe ACTIVE: "
             f"effect={base_fx_type} (shaderFx={base_shader_fx_code}, postFx={base_post_fx_mode}) · "
@@ -3930,6 +3991,7 @@ def burn_manifest(
             a_labels: List[str],
             cur_v_label: str,
             cuda_frames: bool = False,
+            direct_nv12: bool = False,
         ) -> List[str]:
             has_audio_out = (not is_gif) and len(a_labels) > 0
             if has_audio_out:
@@ -3969,6 +4031,7 @@ def burn_manifest(
 
                 gop = str(max(24, fps * 2))
                 color_tags = [
+                    "-color_range", "tv",
                     "-colorspace", "bt709",
                     "-color_primaries", "bt709",
                     "-color_trc", "bt709",
@@ -4007,7 +4070,7 @@ def burn_manifest(
                     if gpu_caps.get("nvencHasLookahead") and quality_mode in ("ultra", "high"):
                         nv_args.extend(["-rc-lookahead", "20"])
                     if not cuda_frames:
-                        nv_args.extend(["-pix_fmt", "yuv420p"])
+                        nv_args.extend(["-pix_fmt", "nv12" if direct_nv12 else "yuv420p"])
                     cmd_loc.extend([
                         *nv_args,
                         *color_tags,
@@ -4035,7 +4098,7 @@ def burn_manifest(
             return cmd_loc
 
         def _has_scene_overlay_content() -> bool:
-            if render_bg_photos_in_flutter or use_gpu_shader_pipe:
+            if fallback_render_bg_photos_in_flutter or fallback_use_gpu_shader_pipe or needs_gpu_shader_pass:
                 return True
             if turbo_bg_eval.has_any:
                 return True
@@ -4060,27 +4123,17 @@ def burn_manifest(
             return False
 
         # ------------------------------------------------------------------
-        # 5A. Primary Path: Native C++ Skia (`flutter_tester`) or Flutter Web WYSIWYG Engine
-        #     100% pixel-identical text animations, ColorWave, glows, shapes & effects!
+        # 5A. Primary Path: Native C++ Skia (`sinhala_gpu_embedder` / `flutter_tester`)
+        #     or Flutter Web WYSIWYG Engine — 100% pixel-identical mobile parity!
         # ------------------------------------------------------------------
         flutter_succeeded = False
         if use_flutter_engine and _has_scene_overlay_content():
             engine_tag = "flutter_native_skia" if flutter_native_ready else "flutter_web"
             engine_label = "Flutter Native Skia" if flutter_native_ready else "Flutter Web"
-            web_manifest = dict(manifest)
-            web_manifest["durationMs"] = int(round(duration_sec * 1000))
-            web_manifest["webRenderFps"] = fps
-            web_manifest["renderBgPhotosInFlutter"] = render_bg_photos_in_flutter
-            if "webRenderWidth" not in web_manifest:
-                short_side = min(width, height)
-                # Render crisp native 1080p for BOTH `high` & `ultra` (stops 720p upscale blur
-                # AND eliminates FFmpeg's slow per-frame CPU Lanczos upscale filter!).
-                max_short = 1080 if quality_mode in ("ultra", "high") else 720
-                if short_side > max_short:
-                    web_w = max(160, int(round(width * (max_short / float(short_side)) / 2.0)) * 2)
-                else:
-                    web_w = width
-                web_manifest["webRenderWidth"] = web_w
+            base_web_manifest = dict(manifest)
+            base_web_manifest["durationMs"] = int(round(duration_sec * 1000))
+            base_web_manifest["webRenderFps"] = fps
+            base_web_manifest["webRenderWidth"] = planned_web_w
 
             flutter_assets = _prepare_optimized_flutter_assets(
                 asset_paths=asset_paths,
@@ -4091,40 +4144,43 @@ def burn_manifest(
                 work_dir=work_dir,
             )
 
-            # Prepare optional Mobile-Parity GPU Shader + PingPongPostFx assets
-            gpu_fx_frames_bin = ""
-            gpu_bg_slides_txt = ""
-            gpu_bg_dec_cmd_base: Optional[List[str]] = None
             total_frames_expected = max(1, int(math.ceil(duration_sec * fps)))
+            gpu_assets_cache: Dict[str, Any] = {
+                "fx_bin": "",
+                "slides_txt": "",
+                "slide_count": max(1, len(image_paths)) if image_paths else 1,
+                "dec_cmd_base": None,
+            }
 
-            if use_gpu_shader_pipe:
+            def _ensure_gpu_fx_and_slides(need_slides: bool, need_video_dec: bool) -> None:
                 stage_w_fx = float(scene_spec.get("stageWidth") or 300.0)
                 stage_h_fx = float(scene_spec.get("stageHeight") or (stage_w_fx * height / max(1, width)))
                 apply_dim_in_gl = (not valid_bg_segs) and (
                     (not has_base_video) or mode == "audio_video_bg" or turbo_bg_eval.has_dynamic_shader_or_grade
                 )
                 apply_anim_in_gl = (not has_base_video) and (not pip_items) and bool(image_paths)
-                gpu_fx_frames_bin = _write_gpu_fx_frames_bin(
-                    out_path=os.path.join(work_dir, "gpu_fx_frames.bin"),
-                    total_frames=total_frames_expected,
-                    fps=fps,
-                    width=width,
-                    height=height,
-                    stage_w=stage_w_fx,
-                    stage_h=stage_h_fx,
-                    base_fx_type=base_fx_type,
-                    base_shader_code=base_shader_fx_code,
-                    base_post_mode=base_post_fx_mode,
-                    base_fx_intensity=base_fx_intensity,
-                    show_effects=show_effects_layer,
-                    base_color_grade=color_grade,
-                    base_dim_opacity=dim_opacity,
-                    apply_dim_in_shader=apply_dim_in_gl,
-                    base_bg_anim=bg_photo_anim,
-                    apply_bg_anim_in_shader=apply_anim_in_gl,
-                    turbo_eval=turbo_bg_eval,
-                )
-                if (not has_base_video) and (not pip_items):
+                if not gpu_assets_cache["fx_bin"]:
+                    gpu_assets_cache["fx_bin"] = _write_gpu_fx_frames_bin(
+                        out_path=os.path.join(work_dir, "gpu_fx_frames.bin"),
+                        total_frames=total_frames_expected,
+                        fps=fps,
+                        width=width,
+                        height=height,
+                        stage_w=stage_w_fx,
+                        stage_h=stage_h_fx,
+                        base_fx_type=base_fx_type,
+                        base_shader_code=base_shader_fx_code,
+                        base_post_mode=base_post_fx_mode,
+                        base_fx_intensity=base_fx_intensity,
+                        show_effects=show_effects_layer,
+                        base_color_grade=color_grade,
+                        base_dim_opacity=dim_opacity,
+                        apply_dim_in_shader=apply_dim_in_gl,
+                        base_bg_anim=bg_photo_anim,
+                        apply_bg_anim_in_shader=apply_anim_in_gl,
+                        turbo_eval=turbo_bg_eval,
+                    )
+                if need_slides and not gpu_assets_cache["slides_txt"]:
                     slide_sources: List[Optional[str]] = list(image_paths) if image_paths else [None]
                     slide_raw_paths: List[str] = []
                     for s_idx, s_src in enumerate(slide_sources):
@@ -4137,10 +4193,12 @@ def burn_manifest(
                             out_raw_path=s_raw,
                         )
                         slide_raw_paths.append(s_raw)
-                    gpu_bg_slides_txt = os.path.join(work_dir, "gpu_slides.txt")
-                    with open(gpu_bg_slides_txt, "w", encoding="utf-8") as sf:
+                    slides_txt = os.path.join(work_dir, "gpu_slides.txt")
+                    with open(slides_txt, "w", encoding="utf-8") as sf:
                         sf.write("\n".join(slide_raw_paths) + "\n")
-                else:
+                    gpu_assets_cache["slides_txt"] = slides_txt
+                    gpu_assets_cache["slide_count"] = max(1, len(slide_raw_paths))
+                if need_video_dec and gpu_assets_cache["dec_cmd_base"] is None:
                     dec_in, dec_fp, _, dec_cur_v, _ = _build_base_graph(
                         skip_video_base=False,
                         render_bg_in_overlay=False,
@@ -4148,7 +4206,7 @@ def burn_manifest(
                         skip_video_dim=apply_dim_in_gl,
                         skip_audio=True,
                     )
-                    gpu_bg_dec_cmd_base = [
+                    gpu_assets_cache["dec_cmd_base"] = [
                         ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
                         *dec_in,
                         "-filter_complex", ";".join(dec_fp),
@@ -4157,33 +4215,68 @@ def burn_manifest(
                         "-r", str(fps), "-t", f"{duration_sec:.3f}",
                     ]
 
-            if use_gpu_shader_pipe:
-                # Stage-3 encoder reads GPU-shaded background from FIFO (input 0) + audio inputs + Skia pipe
-                ff_in_audio, f_parts_audio, a_labels, _, _ = _build_base_graph(
-                    skip_video_base=True,
-                    render_bg_in_overlay=False,
-                    include_video_audio_tracks=True,
-                )
-                # Shift audio input indices by +1 because FIFO background will be input 0!
-                ff_in = list(ff_in_audio)
-                f_parts = [
-                    re.sub(r"\[(\d+):([av])\]", lambda m: f"[{int(m.group(1)) + 1}:{m.group(2)}]", fp_s)
-                    for fp_s in f_parts_audio
-                ]
-                cur_v_base = "0:v"
-                pipe_input_idx = sum(1 for tok in ff_in if tok == "-i") + 1
-            else:
-                ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
-                    skip_video_base=render_bg_photos_in_flutter,
-                    render_bg_in_overlay=render_bg_photos_in_flutter,
-                )
-                pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
-
             pass_seq = [0]
 
-            def _run_flutter_pass(force_disable_cuda_ovl: bool) -> Dict[str, Any]:
+            def _run_flutter_pass(
+                force_disable_cuda_ovl: bool,
+                force_disable_direct: bool = False,
+            ) -> Dict[str, Any]:
                 pass_seq[0] += 1
                 this_pass_id = pass_seq[0]
+
+                eff_direct_mode = "" if force_disable_direct else planned_direct_mode
+                eff_direct_nv12 = eff_direct_mode == "nv12"
+                eff_direct_nv12_bg = eff_direct_nv12 and planned_direct_uses_bg_slides
+                eff_render_bg_in_flutter = (
+                    planned_direct_render_bg_in_flutter
+                    if eff_direct_nv12
+                    else fallback_render_bg_photos_in_flutter
+                )
+                eff_use_gpu_shader_pipe = False if eff_direct_nv12 else fallback_use_gpu_shader_pipe
+
+                web_manifest = dict(base_web_manifest)
+                web_manifest["renderBgPhotosInFlutter"] = eff_render_bg_in_flutter
+
+                pass_direct_slides_txt = ""
+                pass_direct_fx_bin = ""
+                pass_direct_slide_count = 1
+                if eff_direct_nv12_bg:
+                    _ensure_gpu_fx_and_slides(need_slides=True, need_video_dec=False)
+                    pass_direct_slides_txt = gpu_assets_cache["slides_txt"]
+                    pass_direct_fx_bin = gpu_assets_cache["fx_bin"]
+                    pass_direct_slide_count = gpu_assets_cache["slide_count"]
+                elif eff_use_gpu_shader_pipe:
+                    is_slide_bg = (not has_base_video) and (not pip_items)
+                    _ensure_gpu_fx_and_slides(need_slides=is_slide_bg, need_video_dec=(not is_slide_bg))
+
+                if eff_direct_nv12:
+                    # Audio-only base graph: video arrives directly as BT.709 NV12 via pipe:0!
+                    ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
+                        skip_video_base=True,
+                        render_bg_in_overlay=False,
+                    )
+                    pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
+                elif eff_use_gpu_shader_pipe:
+                    # Stage-3 encoder reads GPU-shaded background from FIFO (input 0) + audio inputs + Skia pipe
+                    ff_in_audio, f_parts_audio, a_labels, _, _ = _build_base_graph(
+                        skip_video_base=True,
+                        render_bg_in_overlay=False,
+                        include_video_audio_tracks=True,
+                    )
+                    ff_in = list(ff_in_audio)
+                    f_parts = [
+                        re.sub(r"\[(\d+):([av])\]", lambda m: f"[{int(m.group(1)) + 1}:{m.group(2)}]", fp_s)
+                        for fp_s in f_parts_audio
+                    ]
+                    cur_v_base = "0:v"
+                    pipe_input_idx = sum(1 for tok in ff_in if tok == "-i") + 1
+                else:
+                    ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
+                        skip_video_base=eff_render_bg_in_flutter,
+                        render_bg_in_overlay=eff_render_bg_in_flutter,
+                    )
+                    pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
+
                 proc_holder: Dict[str, Any] = {
                     "proc": None,
                     "shader_proc": None,
@@ -4195,6 +4288,7 @@ def burn_manifest(
                     "shader_stderr": [],
                     "broken": False,
                     "used_cuda_overlay": False,
+                    "used_direct_mode": eff_direct_mode,
                 }
                 last_rep_holder = {"t": 0.0, "log_t": 0.0}
 
@@ -4231,154 +4325,178 @@ def burn_manifest(
 
                 def _on_flutter_frame(fidx: int, fw: int, fh: int, raw_bytes: bytes) -> None:
                     if proc_holder["proc"] is None:
-                        if use_gpu_shader_pipe:
-                            bg_out_fifo = os.path.join(work_dir, f"gpu_bg_out_{this_pass_id}.rgba")
-                            os.mkfifo(bg_out_fifo)
-                            proc_holder["fifos"].append(bg_out_fifo)
-
-                            shader_env = dict(os.environ)
-                            shader_env.update(ensure_nvidia_egl_ready())
-                            sh_dir = os.path.dirname(os.path.abspath(gpu_shader_bin))
-                            prev_ld = shader_env.get("LD_LIBRARY_PATH", "")
-                            shader_env["LD_LIBRARY_PATH"] = f"{sh_dir}:{prev_ld}" if prev_ld else sh_dir
-
-                            shader_cmd = [
-                                gpu_shader_bin,
-                                "--gpu-shader-pipe",
-                                f"--width={width}",
-                                f"--height={height}",
-                                f"--total-frames={total_frames_expected}",
-                                f"--fx-frames={gpu_fx_frames_bin}",
-                                f"--out-path={bg_out_fifo}",
-                            ]
-                            if gpu_shader_allow_sw:
-                                shader_cmd.append("--allow-sw-gpu")
-
-                            if gpu_bg_slides_txt:
-                                shader_cmd.append(f"--bg-slides={gpu_bg_slides_txt}")
-                            elif gpu_bg_dec_cmd_base is not None:
-                                bg_in_fifo = os.path.join(work_dir, f"gpu_bg_in_{this_pass_id}.rgba")
-                                os.mkfifo(bg_in_fifo)
-                                proc_holder["fifos"].append(bg_in_fifo)
-                                shader_cmd.append(f"--in-path={bg_in_fifo}")
-                                p_dec = subprocess.Popen(
-                                    [*gpu_bg_dec_cmd_base, bg_in_fifo],
-                                    stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                )
-                                proc_holder["dec_proc"] = p_dec
-
-                            p_sh = subprocess.Popen(
-                                shader_cmd,
-                                env=shader_env,
-                                stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE,
-                            )
-                            proc_holder["shader_proc"] = p_sh
-
-                            def _drain_sh() -> None:
-                                if not p_sh.stderr:
-                                    return
-                                for raw in p_sh.stderr:
-                                    line = raw.decode("utf-8", errors="ignore").strip()
-                                    if line:
-                                        proc_holder["shader_stderr"].append(line)
-                                        if len(proc_holder["shader_stderr"]) > 30:
-                                            proc_holder["shader_stderr"].pop(0)
-
-                            sht = threading.Thread(target=_drain_sh, daemon=True)
-                            sht.start()
-                            proc_holder["shader_err_thread"] = sht
-
-                            ff_in_full = [
-                                "-f", "rawvideo",
-                                "-pix_fmt", "rgba",
-                                "-s", f"{width}x{height}",
-                                "-r", str(fps),
-                                "-i", bg_out_fifo,
-                                *ff_in,
-                                "-f", "rawvideo",
-                                "-pix_fmt", "rgba",
-                                "-s", f"{fw}x{fh}",
-                                "-r", str(fps),
-                                "-i", "pipe:0",
-                            ]
-                        else:
+                        if eff_direct_nv12:
                             ff_in_full = list(ff_in) + [
                                 "-f", "rawvideo",
-                                "-pix_fmt", "rgba",
+                                "-pix_fmt", "nv12",
                                 "-s", f"{fw}x{fh}",
                                 "-r", str(fps),
+                                "-color_range", "tv",
+                                "-colorspace", "bt709",
+                                "-color_primaries", "bt709",
+                                "-color_trc", "bt709",
                                 "-i", "pipe:0",
                             ]
-                        f_parts_full = list(f_parts)
-                        allow_cuda_ovl = not force_disable_cuda_ovl
-                        use_cuda_scale_direct = (
-                            allow_cuda_ovl
-                            and (not is_gif)
-                            and render_bg_photos_in_flutter
-                            and encoder == "h264_nvenc"
-                            and bool(gpu_caps.get("hasScaleCudaRgba"))
-                        )
-                        use_cuda_direct_via_overlay = (
-                            allow_cuda_ovl
-                            and (not is_gif)
-                            and render_bg_photos_in_flutter
-                            and (not use_cuda_scale_direct)
-                            and (fw, fh) == (width, height)
-                            and encoder == "h264_nvenc"
-                            and bool(gpu_caps.get("hasDirectViaOverlayCuda"))
-                        )
-                        use_cuda_ovl = (
-                            allow_cuda_ovl
-                            and (not is_gif)
-                            and (not render_bg_photos_in_flutter)
-                            and (fw, fh) == (width, height)
-                            and encoder == "h264_nvenc"
-                            and bool(gpu_caps.get("hasOverlayCuda"))
-                        )
-                        if render_bg_photos_in_flutter:
-                            if use_cuda_scale_direct:
-                                f_parts_full.append(
-                                    f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda,"
-                                    f"scale_cuda={width}:{height}:format=nv12,setsar=1[vfinal]"
-                                )
-                                proc_holder["used_cuda_overlay"] = True
-                            elif use_cuda_direct_via_overlay:
-                                base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "yuv420p")
-                                f_parts_full.append(
-                                    f"color=c=black:s={width}x{height}:r={fps},format={base_cu_fmt},setsar=1,hwupload_cuda[vblk_cu]"
-                                )
-                                f_parts_full.append(f"[{pipe_input_idx}:v]format=rgba,setsar=1,hwupload_cuda[vovl_cu]")
-                                f_parts_full.append("[vblk_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
-                                proc_holder["used_cuda_overlay"] = True
-                            elif (fw, fh) != (width, height):
-                                f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos,setsar=1[vfinal]")
-                            else:
-                                f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
-                        elif use_cuda_ovl:
-                            base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "nv12")
-                            ovl_cu_fmt = str(gpu_caps.get("overlayCudaOvlFmt") or "rgba")
-                            f_parts_full.append(f"[{cur_v_base}]setsar=1,format={base_cu_fmt},hwupload_cuda[vbase_cu]")
-                            f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1,format={ovl_cu_fmt},hwupload_cuda[vovl_cu]")
-                            f_parts_full.append("[vbase_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
-                            proc_holder["used_cuda_overlay"] = True
+                            f_parts_full = list(f_parts)
+                            f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
+                            cmd_fw = _finalize_ffmpeg_cmd(
+                                ff_in_full,
+                                f_parts_full,
+                                list(a_labels),
+                                "vfinal",
+                                cuda_frames=False,
+                                direct_nv12=True,
+                            )
                         else:
-                            if (fw, fh) != (width, height):
-                                f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos[vovl]")
-                                f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1:format=yuv420:eval=init,setsar=1[vfinal]")
-                            else:
-                                f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1:format=yuv420:eval=init,setsar=1[vfinal]")
+                            if eff_use_gpu_shader_pipe:
+                                bg_out_fifo = os.path.join(work_dir, f"gpu_bg_out_{this_pass_id}.rgba")
+                                os.mkfifo(bg_out_fifo)
+                                proc_holder["fifos"].append(bg_out_fifo)
 
-                        cmd_fw = _finalize_ffmpeg_cmd(
-                            ff_in_full,
-                            f_parts_full,
-                            list(a_labels),
-                            "vfinal",
-                            cuda_frames=(use_cuda_ovl or use_cuda_scale_direct or use_cuda_direct_via_overlay),
-                        )
+                                shader_env = dict(os.environ)
+                                shader_env.update(ensure_nvidia_egl_ready())
+                                sh_dir = os.path.dirname(os.path.abspath(gpu_shader_bin))
+                                prev_ld = shader_env.get("LD_LIBRARY_PATH", "")
+                                shader_env["LD_LIBRARY_PATH"] = f"{sh_dir}:{prev_ld}" if prev_ld else sh_dir
+
+                                shader_cmd = [
+                                    gpu_shader_bin,
+                                    "--gpu-shader-pipe",
+                                    f"--width={width}",
+                                    f"--height={height}",
+                                    f"--total-frames={total_frames_expected}",
+                                    f"--fx-frames={gpu_assets_cache['fx_bin']}",
+                                    f"--out-path={bg_out_fifo}",
+                                ]
+                                if gpu_shader_allow_sw:
+                                    shader_cmd.append("--allow-sw-gpu")
+
+                                if gpu_assets_cache["slides_txt"] and (not has_base_video) and (not pip_items):
+                                    shader_cmd.append(f"--bg-slides={gpu_assets_cache['slides_txt']}")
+                                elif gpu_assets_cache["dec_cmd_base"] is not None:
+                                    bg_in_fifo = os.path.join(work_dir, f"gpu_bg_in_{this_pass_id}.rgba")
+                                    os.mkfifo(bg_in_fifo)
+                                    proc_holder["fifos"].append(bg_in_fifo)
+                                    shader_cmd.append(f"--in-path={bg_in_fifo}")
+                                    p_dec = subprocess.Popen(
+                                        [*gpu_assets_cache["dec_cmd_base"], bg_in_fifo],
+                                        stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                    )
+                                    proc_holder["dec_proc"] = p_dec
+
+                                p_sh = subprocess.Popen(
+                                    shader_cmd,
+                                    env=shader_env,
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE,
+                                )
+                                proc_holder["shader_proc"] = p_sh
+
+                                def _drain_sh() -> None:
+                                    if not p_sh.stderr:
+                                        return
+                                    for raw in p_sh.stderr:
+                                        line = raw.decode("utf-8", errors="ignore").strip()
+                                        if line:
+                                            proc_holder["shader_stderr"].append(line)
+                                            if len(proc_holder["shader_stderr"]) > 30:
+                                                proc_holder["shader_stderr"].pop(0)
+
+                                sht = threading.Thread(target=_drain_sh, daemon=True)
+                                sht.start()
+                                proc_holder["shader_err_thread"] = sht
+
+                                ff_in_full = [
+                                    "-f", "rawvideo",
+                                    "-pix_fmt", "rgba",
+                                    "-s", f"{width}x{height}",
+                                    "-r", str(fps),
+                                    "-i", bg_out_fifo,
+                                    *ff_in,
+                                    "-f", "rawvideo",
+                                    "-pix_fmt", "rgba",
+                                    "-s", f"{fw}x{fh}",
+                                    "-r", str(fps),
+                                    "-i", "pipe:0",
+                                ]
+                            else:
+                                ff_in_full = list(ff_in) + [
+                                    "-f", "rawvideo",
+                                    "-pix_fmt", "rgba",
+                                    "-s", f"{fw}x{fh}",
+                                    "-r", str(fps),
+                                    "-i", "pipe:0",
+                                ]
+                            f_parts_full = list(f_parts)
+                            allow_cuda_ovl = not force_disable_cuda_ovl
+                            use_cuda_scale_direct = (
+                                allow_cuda_ovl
+                                and (not is_gif)
+                                and eff_render_bg_in_flutter
+                                and encoder == "h264_nvenc"
+                                and bool(gpu_caps.get("hasScaleCudaRgba"))
+                            )
+                            use_cuda_direct_via_overlay = (
+                                allow_cuda_ovl
+                                and (not is_gif)
+                                and eff_render_bg_in_flutter
+                                and (not use_cuda_scale_direct)
+                                and (fw, fh) == (width, height)
+                                and encoder == "h264_nvenc"
+                                and bool(gpu_caps.get("hasDirectViaOverlayCuda"))
+                            )
+                            use_cuda_ovl = (
+                                allow_cuda_ovl
+                                and (not is_gif)
+                                and (not eff_render_bg_in_flutter)
+                                and (fw, fh) == (width, height)
+                                and encoder == "h264_nvenc"
+                                and bool(gpu_caps.get("hasOverlayCuda"))
+                            )
+                            if eff_render_bg_in_flutter:
+                                if use_cuda_scale_direct:
+                                    f_parts_full.append(
+                                        f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda,"
+                                        f"scale_cuda={width}:{height}:format=nv12,setsar=1[vfinal]"
+                                    )
+                                    proc_holder["used_cuda_overlay"] = True
+                                elif use_cuda_direct_via_overlay:
+                                    base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "yuv420p")
+                                    f_parts_full.append(
+                                        f"color=c=black:s={width}x{height}:r={fps},format={base_cu_fmt},setsar=1,hwupload_cuda[vblk_cu]"
+                                    )
+                                    f_parts_full.append(f"[{pipe_input_idx}:v]format=rgba,setsar=1,hwupload_cuda[vovl_cu]")
+                                    f_parts_full.append("[vblk_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
+                                    proc_holder["used_cuda_overlay"] = True
+                                elif (fw, fh) != (width, height):
+                                    f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos,setsar=1[vfinal]")
+                                else:
+                                    f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
+                            elif use_cuda_ovl:
+                                base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "nv12")
+                                ovl_cu_fmt = str(gpu_caps.get("overlayCudaOvlFmt") or "rgba")
+                                f_parts_full.append(f"[{cur_v_base}]setsar=1,format={base_cu_fmt},hwupload_cuda[vbase_cu]")
+                                f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1,format={ovl_cu_fmt},hwupload_cuda[vovl_cu]")
+                                f_parts_full.append("[vbase_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
+                                proc_holder["used_cuda_overlay"] = True
+                            else:
+                                if (fw, fh) != (width, height):
+                                    f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos[vovl]")
+                                    f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1:format=yuv420:eval=init,setsar=1[vfinal]")
+                                else:
+                                    f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1:format=yuv420:eval=init,setsar=1[vfinal]")
+
+                            cmd_fw = _finalize_ffmpeg_cmd(
+                                ff_in_full,
+                                f_parts_full,
+                                list(a_labels),
+                                "vfinal",
+                                cuda_frames=(use_cuda_ovl or use_cuda_scale_direct or use_cuda_direct_via_overlay),
+                            )
+
                         p_fw = subprocess.Popen(
                             cmd_fw,
                             stdin=subprocess.PIPE,
@@ -4429,11 +4547,17 @@ def burn_manifest(
                                 on_progress=_on_flutter_progress,
                                 is_cancelled=is_cancelled,
                                 fallback_font_path=_find_fallback_sinhala_font() or "",
+                                direct_mode=eff_direct_mode,
+                                direct_bg_slides_path=pass_direct_slides_txt,
+                                direct_fx_frames_path=pass_direct_fx_bin,
+                                direct_dynamic_bg=direct_dynamic_bg,
+                                direct_slide_count=pass_direct_slide_count,
                             )
                         except Exception as gpu_emb_err:
-                            # If GPU EGL embedder failed before writing a completed file,
-                            # automatically retry cleanly with native CPU `flutter_tester`
-                            # before ever dropping down to Pillow!
+                            # If Direct Capture failed, bubble out so outer retry disables Direct Capture
+                            # cleanly (rebuilding standard FFmpeg graph) BEFORE falling back to CPU Skia!
+                            if eff_direct_mode:
+                                raise
                             if (
                                 (is_cancelled and is_cancelled())
                                 or "cancelled" in str(gpu_emb_err).lower()
@@ -4515,34 +4639,60 @@ def burn_manifest(
                             + (f" [GPUShader: {sh_tail}]" if sh_tail else "")
                         )
                         setattr(err, "used_cuda_overlay", bool(proc_holder["used_cuda_overlay"]))
+                        setattr(err, "used_direct_mode", str(proc_holder["used_direct_mode"] or ""))
                         raise err
 
                     fw_stats["cudaOverlay"] = bool(proc_holder["used_cuda_overlay"])
-                    fw_stats["gpuShaderPipe"] = bool(use_gpu_shader_pipe)
+                    fw_stats["gpuShaderPipe"] = bool(eff_use_gpu_shader_pipe or eff_direct_nv12_bg)
                     return fw_stats
                 except Exception as pass_err:
                     was_cuda = bool(proc_holder["used_cuda_overlay"])
+                    was_direct = str(proc_holder["used_direct_mode"] or "")
                     _cleanup_ff_proc()
                     if not hasattr(pass_err, "used_cuda_overlay"):
                         setattr(pass_err, "used_cuda_overlay", was_cuda)
+                    if not hasattr(pass_err, "used_direct_mode"):
+                        setattr(pass_err, "used_direct_mode", was_direct)
                     raise
 
             report(0.10, f"Starting {engine_label} WYSIWYG Engine on {gpu_label}...")
             try:
                 try:
-                    fw_stats = _run_flutter_pass(force_disable_cuda_ovl=False)
+                    fw_stats = _run_flutter_pass(force_disable_cuda_ovl=False, force_disable_direct=False)
                 except Exception as first_err:
-                    # NEVER let a CUDA filtergraph quirk degrade Flutter Native Skia to Pillow!
-                    if (
-                        getattr(first_err, "used_cuda_overlay", False)
-                        and not ((is_cancelled and is_cancelled()) or "cancelled" in str(first_err).lower())
-                    ):
+                    is_cancel_err = bool(
+                        (is_cancelled and is_cancelled()) or "cancelled" in str(first_err).lower()
+                    )
+                    if is_cancel_err:
+                        raise
+                    if getattr(first_err, "used_direct_mode", ""):
+                        print(
+                            f"⚠️ Direct GPU FBO pass note ({first_err}); "
+                            f"retrying {engine_label} with standard GPU/CPU Skia stream...",
+                            flush=True,
+                        )
+                        try:
+                            fw_stats = _run_flutter_pass(force_disable_cuda_ovl=False, force_disable_direct=True)
+                        except Exception as second_err:
+                            if (
+                                getattr(second_err, "used_cuda_overlay", False)
+                                and not ((is_cancelled and is_cancelled()) or "cancelled" in str(second_err).lower())
+                            ):
+                                print(
+                                    f"⚠️ CUDA overlay FFmpeg pass failed ({second_err}); "
+                                    f"retrying {engine_label} with standard CPU overlay + {encoder}...",
+                                    flush=True,
+                                )
+                                fw_stats = _run_flutter_pass(force_disable_cuda_ovl=True, force_disable_direct=True)
+                            else:
+                                raise
+                    elif getattr(first_err, "used_cuda_overlay", False):
                         print(
                             f"⚠️ CUDA overlay FFmpeg pass failed ({first_err}); "
                             f"retrying {engine_label} with standard CPU overlay + {encoder}...",
                             flush=True,
                         )
-                        fw_stats = _run_flutter_pass(force_disable_cuda_ovl=True)
+                        fw_stats = _run_flutter_pass(force_disable_cuda_ovl=True, force_disable_direct=True)
                     else:
                         raise
 
@@ -4552,10 +4702,16 @@ def burn_manifest(
                 fw_stats["qualityMode"] = quality_mode
                 avg_fps = round(fw_stats.get("framesWritten", 0) / max(0.1, elapsed_sec), 1)
                 fw_stats["avgFps"] = avg_fps
+                dm_val = str(fw_stats.get("directMode") or "")
+                dm_suffix = (
+                    " + Direct GPU NV12"
+                    if dm_val == "nv12"
+                    else (" + Direct GPU Straight-RGBA" if dm_val == "straight_rgba" else "")
+                )
                 print(
                     f"  ⚡ Cloud Render Stats: {fw_stats.get('frameWidth', width)}x{fw_stats.get('frameHeight', height)} "
                     f"({quality_mode.upper()}) · {fw_stats.get('backend', engine_tag)}"
-                    f"{' (' + fw_stats.get('gpuRenderer', '') + ')' if fw_stats.get('gpuRenderer') else ''} · "
+                    f"{' (' + fw_stats.get('gpuRenderer', '') + ')' if fw_stats.get('gpuRenderer') else ''}{dm_suffix} · "
                     f"{encoder}{' + CUDA overlay' if fw_stats.get('cudaOverlay') else ''} · "
                     f"Skia unique={fw_stats.get('framesRendered', 0)}, "
                     f"cached={fw_stats.get('framesRepeated', 0)}, "

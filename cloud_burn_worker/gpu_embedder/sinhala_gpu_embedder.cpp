@@ -17,7 +17,11 @@
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <flutter_embedder.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -91,6 +95,8 @@ struct ScheduledTask {
   }
 };
 
+struct DirectCaptureState;
+
 struct EmbedderState {
   // EGL / GLES state
   EGLDisplay display = EGL_NO_DISPLAY;
@@ -99,6 +105,8 @@ struct EmbedderState {
   EGLSurface main_surface = EGL_NO_SURFACE;
   EGLContext res_ctx = EGL_NO_CONTEXT;
   EGLSurface res_surface = EGL_NO_SURFACE;
+  EGLContext cap_ctx = EGL_NO_CONTEXT;
+  EGLSurface cap_surface = EGL_NO_SURFACE;
   void* gles_dl = nullptr;
 
   std::string gl_vendor;
@@ -112,6 +120,12 @@ struct EmbedderState {
   GLuint ds_rbo = 0;
   uint32_t fbo_w = 0;
   uint32_t fbo_h = 0;
+
+  // Optional Direct GPU FBO Capture + On-GPU Composite + BT.709 NV12 / Straight-RGBA SHM pipeline
+  DirectCaptureState* direct_cap = nullptr;
+  std::mutex present_mu;
+  std::condition_variable present_cv;
+  uint64_t present_seq = 0;
 
   // Engine & platform task runner state
   FlutterEngine engine = nullptr;
@@ -219,7 +233,20 @@ bool TryInitEglDisplay(EGLDisplay dpy, EmbedderState& st) {
     res_surf = EGL_NO_SURFACE;
   }
 
+  // Dedicated shared capture context for Platform Thread Direct FBO -> NV12 / Straight-RGBA!
+  EGLSurface cap_surf = eglCreatePbufferSurface(dpy, chosen_cfg, pbuf_attribs);
+  EGLContext cap_ctx = EGL_NO_CONTEXT;
+  if (cap_surf != EGL_NO_SURFACE) {
+    cap_ctx = eglCreateContext(dpy, chosen_cfg, main_ctx, ctx_attribs);
+    if (cap_ctx == EGL_NO_CONTEXT) {
+      eglDestroySurface(dpy, cap_surf);
+      cap_surf = EGL_NO_SURFACE;
+    }
+  }
+
   if (!eglMakeCurrent(dpy, main_surf, main_surf, main_ctx)) {
+    if (cap_ctx != EGL_NO_CONTEXT) eglDestroyContext(dpy, cap_ctx);
+    if (cap_surf != EGL_NO_SURFACE) eglDestroySurface(dpy, cap_surf);
     if (res_ctx != EGL_NO_CONTEXT) eglDestroyContext(dpy, res_ctx);
     eglDestroyContext(dpy, main_ctx);
     if (res_surf != EGL_NO_SURFACE) eglDestroySurface(dpy, res_surf);
@@ -244,6 +271,8 @@ bool TryInitEglDisplay(EGLDisplay dpy, EmbedderState& st) {
   st.main_surface = main_surf;
   st.res_ctx = res_ctx;
   st.res_surface = res_surf;
+  st.cap_ctx = cap_ctx;
+  st.cap_surface = cap_surf;
   return true;
 }
 
@@ -258,14 +287,16 @@ void DestroyEgl(EmbedderState& st) {
       eglMakeCurrent(st.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
   }
+  if (st.cap_ctx != EGL_NO_CONTEXT) eglDestroyContext(st.display, st.cap_ctx);
   if (st.res_ctx != EGL_NO_CONTEXT) eglDestroyContext(st.display, st.res_ctx);
   if (st.main_ctx != EGL_NO_CONTEXT) eglDestroyContext(st.display, st.main_ctx);
+  if (st.cap_surface != EGL_NO_SURFACE) eglDestroySurface(st.display, st.cap_surface);
   if (st.res_surface != EGL_NO_SURFACE) eglDestroySurface(st.display, st.res_surface);
   if (st.main_surface != EGL_NO_SURFACE) eglDestroySurface(st.display, st.main_surface);
   eglTerminate(st.display);
   st.display = EGL_NO_DISPLAY;
-  st.main_ctx = st.res_ctx = EGL_NO_CONTEXT;
-  st.main_surface = st.res_surface = EGL_NO_SURFACE;
+  st.main_ctx = st.res_ctx = st.cap_ctx = EGL_NO_CONTEXT;
+  st.main_surface = st.res_surface = st.cap_surface = EGL_NO_SURFACE;
 }
 
 bool InitHeadlessEgl(EmbedderState& st, bool allow_software) {
@@ -296,6 +327,8 @@ bool InitHeadlessEgl(EmbedderState& st, bool allow_software) {
             st.main_surface = probe.main_surface;
             st.res_ctx = probe.res_ctx;
             st.res_surface = probe.res_surface;
+            st.cap_ctx = probe.cap_ctx;
+            st.cap_surface = probe.cap_surface;
             st.gl_vendor = probe.gl_vendor;
             st.gl_renderer = probe.gl_renderer;
             st.gl_version = probe.gl_version;
@@ -397,8 +430,20 @@ uint32_t OnFboWithFrameInfo(void* user_data, const FlutterFrameInfo* info) {
   return st->fbo;
 }
 
-bool OnPresentWithInfo(void* /*user_data*/, const FlutterPresentInfo* /*info*/) {
-  glFlush();
+bool OnPresentWithInfo(void* user_data, const FlutterPresentInfo* /*info*/) {
+  auto* st = static_cast<EmbedderState*>(user_data);
+  if (st && st->direct_cap != nullptr) {
+    // Ensure Flutter Raster Thread GPU commands on `st->color_tex` are 100% committed
+    // for shared `cap_ctx` before waking Platform Thread direct capture!
+    glFinish();
+    {
+      std::lock_guard<std::mutex> lk(st->present_mu);
+      st->present_seq++;
+    }
+    st->present_cv.notify_all();
+  } else {
+    glFlush();
+  }
   return true;
 }
 
@@ -441,12 +486,69 @@ void OnVsyncCallback(void* user_data, intptr_t baton) {
   st->loop_cv.notify_one();
 }
 
+static bool CaptureDirectFrameToShm(
+    EmbedderState& st,
+    uint32_t frame_idx,
+    uint32_t slot_idx,
+    uint32_t flags);
+
 void OnPlatformMessage(const FlutterPlatformMessage* msg, void* user_data) {
   auto* st = static_cast<EmbedderState*>(user_data);
   if (!msg) return;
   if (msg->channel && std::strcmp(msg->channel, "sinhala_studio/shutdown") == 0) {
     st->should_exit.store(true);
     st->loop_cv.notify_all();
+    st->present_cv.notify_all();
+    if (msg->response_handle && st->engine) {
+      FlutterEngineSendPlatformMessageResponse(st->engine, msg->response_handle, nullptr, 0);
+    }
+    return;
+  }
+  if (msg->channel && std::strcmp(msg->channel, "sinhala_studio/get_present_seq") == 0) {
+    uint64_t cur_seq = 0;
+    {
+      std::lock_guard<std::mutex> lk(st->present_mu);
+      cur_seq = st->present_seq;
+    }
+    if (msg->response_handle && st->engine) {
+      FlutterEngineSendPlatformMessageResponse(
+          st->engine, msg->response_handle, reinterpret_cast<const uint8_t*>(&cur_seq), 8);
+    }
+    return;
+  }
+  if (msg->channel && std::strcmp(msg->channel, "sinhala_studio/capture_frame") == 0) {
+    uint8_t status = 1;  // 0 = OK, 1 = ERROR
+    if (msg->message && msg->message_size >= 12) {
+      uint32_t fidx = 0, slot_idx = 0, flags = 0;
+      uint64_t min_present_seq = 0;
+      std::memcpy(&fidx, msg->message + 0, 4);
+      std::memcpy(&slot_idx, msg->message + 4, 4);
+      std::memcpy(&flags, msg->message + 8, 4);
+      if (msg->message_size >= 20) {
+        std::memcpy(&min_present_seq, msg->message + 12, 8);
+      }
+      const bool skip_overlay = (flags & 1u) != 0;
+      if (!skip_overlay && min_present_seq > 0) {
+        std::unique_lock<std::mutex> lk(st->present_mu);
+        bool ok_wait = st->present_cv.wait_for(lk, std::chrono::milliseconds(3000), [&] {
+          return st->present_seq >= min_present_seq || st->should_exit.load() || g_sig_stop.load();
+        });
+        if (!ok_wait) {
+          std::fprintf(stderr,
+                       "[SinhalaDirectCap] WARN: timed out waiting for present_seq>=%llu (at %llu) at frame %u\n",
+                       static_cast<unsigned long long>(min_present_seq),
+                       static_cast<unsigned long long>(st->present_seq),
+                       fidx);
+        }
+      }
+      if (CaptureDirectFrameToShm(*st, fidx, slot_idx, flags)) {
+        status = 0;
+      }
+    }
+    if (msg->response_handle && st->engine) {
+      FlutterEngineSendPlatformMessageResponse(st->engine, msg->response_handle, &status, 1);
+    }
+    return;
   }
   if (msg->response_handle && st->engine) {
     FlutterEngineSendPlatformMessageResponse(st->engine, msg->response_handle, nullptr, 0);
@@ -592,62 +694,8 @@ static bool WriteExactFile(FILE* fp, const void* buf, size_t nbytes) {
   return true;
 }
 
-static int RunGpuShaderPipe(
-    EmbedderState& st,
-    int out_w,
-    int out_h,
-    int total_frames,
-    const std::string& fx_frames_path,
-    const std::string& in_path,
-    const std::string& bg_slides_path,
-    const std::string& out_path) {
-  if (!eglMakeCurrent(st.display, st.main_surface, st.main_surface, st.main_ctx)) {
-    std::fprintf(stderr, "[SinhalaGpuPipe] eglMakeCurrent failed.\n");
-    return 51;
-  }
-
-  // Load per-frame 136-byte FX table (falls back to identity if omitted)
-  std::vector<GpuFxFrameParams> fx_table;
-  if (!fx_frames_path.empty()) {
-    std::ifstream fx_in(fx_frames_path, std::ios::binary | std::ios::ate);
-    if (!fx_in) {
-      std::fprintf(stderr, "[SinhalaGpuPipe] Cannot open fx-frames file: %s\n", fx_frames_path.c_str());
-      return 52;
-    }
-    std::streamsize sz = fx_in.tellg();
-    fx_in.seekg(0, std::ios::beg);
-    size_t count = static_cast<size_t>(sz) / sizeof(GpuFxFrameParams);
-    if (count > 0) {
-      fx_table.resize(count);
-      fx_in.read(reinterpret_cast<char*>(fx_table.data()), static_cast<std::streamsize>(count * sizeof(GpuFxFrameParams)));
-    }
-  }
-  if (fx_table.empty()) {
-    GpuFxFrameParams def = {};
-    def.contrast = 1.0f;
-    def.saturation = 1.0f;
-    def.wheel_gain_r = def.wheel_gain_g = def.wheel_gain_b = 1.0f;
-    def.bg_scale_x = def.bg_scale_y = def.bg_alpha = 1.0f;
-    fx_table.push_back(def);
-  }
-
-  // Optional static/slideshow raw RGBA slide file list (zero FFmpeg decode overhead!)
-  std::vector<std::string> slide_paths;
-  if (!bg_slides_path.empty()) {
-    std::ifstream sl_in(bg_slides_path);
-    std::string line;
-    while (std::getline(sl_in, line)) {
-      while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-      if (!line.empty()) slide_paths.push_back(line);
-    }
-    if (slide_paths.empty()) {
-      std::fprintf(stderr, "[SinhalaGpuPipe] Empty bg-slides list: %s\n", bg_slides_path.c_str());
-      return 53;
-    }
-  }
-
   // Exact OnDeviceVideoBurner.kt Shader A (Tex2DQuadRenderer: 25 GPU FX + 16-param Pro Grade + BgTransform)
-  static const char* kPrimaryVs = R"GLSL(
+static const char* kPrimaryVs = R"GLSL(
     attribute vec4 aPosition;
     attribute vec2 aTexCoord;
     uniform vec4 uBgScaleShift;
@@ -669,7 +717,7 @@ static int RunGpuShaderPipe(
     }
   )GLSL";
 
-  static const char* kPrimaryFs = R"GLSL(
+static const char* kPrimaryFs = R"GLSL(
     precision highp float;
     varying vec2 vTexCoord;
     varying vec2 vScreenUv;
@@ -933,8 +981,7 @@ static int RunGpuShaderPipe(
     }
   )GLSL";
 
-  // Exact OnDeviceVideoBurner.kt Shader C (PingPongPostFx: 9-tap separable blur + 8 modes)
-  static const char* kSimpleVs = R"GLSL(
+static const char* kSimpleVs = R"GLSL(
     attribute vec4 aPosition;
     attribute vec2 aTexCoord;
     varying vec2 vTexCoord;
@@ -944,7 +991,7 @@ static int RunGpuShaderPipe(
     }
   )GLSL";
 
-  static const char* kBlurFs = R"GLSL(
+static const char* kBlurFs = R"GLSL(
     precision highp float;
     varying vec2 vTexCoord;
     uniform sampler2D sTexture;
@@ -969,7 +1016,7 @@ static int RunGpuShaderPipe(
     }
   )GLSL";
 
-  static const char* kCompFs = R"GLSL(
+static const char* kCompFs = R"GLSL(
     precision highp float;
     varying vec2 vTexCoord;
     uniform sampler2D sSceneTex;
@@ -1039,7 +1086,7 @@ static int RunGpuShaderPipe(
     }
   )GLSL";
 
-  static const char* kBlitFs = R"GLSL(
+static const char* kBlitFs = R"GLSL(
     precision mediump float;
     varying vec2 vTexCoord;
     uniform sampler2D sTex;
@@ -1047,6 +1094,124 @@ static int RunGpuShaderPipe(
       gl_FragColor = vec4(texture2D(sTex, vTexCoord).rgb, 1.0);
     }
   )GLSL";
+
+static const char* kOverlayPremulFs = R"GLSL(
+    precision mediump float;
+    varying vec2 vTexCoord;
+    uniform sampler2D sTex;
+    void main() {
+      gl_FragColor = texture2D(sTex, vTexCoord);
+    }
+  )GLSL";
+
+static const char* kStraightRgbaFlipFs = R"GLSL(
+    precision highp float;
+    varying vec2 vTexCoord;
+    uniform sampler2D sTex;
+    void main() {
+      vec4 c = texture2D(sTex, vTexCoord);
+      if (c.a <= 0.001) {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+      } else {
+        gl_FragColor = vec4(clamp(c.rgb / c.a, 0.0, 1.0), c.a);
+      }
+    }
+  )GLSL";
+
+// Exact ITU-R BT.709 limited-range (16..235 / 16..240) packed 4-byte-per-RGBA8 NV12 shaders!
+static const char* kNv12YFs = R"GLSL(
+    precision highp float;
+    uniform sampler2D sTex;
+    uniform vec2 uSize;
+    float rgbToY709(vec3 rgb) {
+      return clamp(16.0 / 255.0 + dot(rgb, vec3(0.18258588, 0.61423059, 0.06200706)), 16.0 / 255.0, 235.0 / 255.0);
+    }
+    void main() {
+      float qx = floor(gl_FragCoord.x);
+      float py = floor(gl_FragCoord.y);
+      float v = 1.0 - (py + 0.5) / uSize.y;
+      float bx = qx * 4.0;
+      float y0 = rgbToY709(texture2D(sTex, vec2((bx + 0.5) / uSize.x, v)).rgb);
+      float y1 = rgbToY709(texture2D(sTex, vec2((bx + 1.5) / uSize.x, v)).rgb);
+      float y2 = rgbToY709(texture2D(sTex, vec2((bx + 2.5) / uSize.x, v)).rgb);
+      float y3 = rgbToY709(texture2D(sTex, vec2((bx + 3.5) / uSize.x, v)).rgb);
+      gl_FragColor = vec4(y0, y1, y2, y3);
+    }
+  )GLSL";
+
+static const char* kNv12UvFs = R"GLSL(
+    precision highp float;
+    uniform sampler2D sTex;
+    uniform vec2 uSize;
+    vec2 rgbToUv709(vec3 rgb) {
+      float u = 128.0 / 255.0 + dot(rgb, vec3(-0.10064373, -0.33857195, 0.43921569));
+      float v = 128.0 / 255.0 + dot(rgb, vec3(0.43921569, -0.39894216, -0.04027353));
+      return clamp(vec2(u, v), 16.0 / 255.0, 240.0 / 255.0);
+    }
+    void main() {
+      float qx = floor(gl_FragCoord.x);
+      float py = floor(gl_FragCoord.y);
+      float v = 1.0 - (py * 2.0 + 1.0) / uSize.y;
+      float bx = qx * 4.0;
+      vec2 uv0 = rgbToUv709(texture2D(sTex, vec2((bx + 1.0) / uSize.x, v)).rgb);
+      vec2 uv1 = rgbToUv709(texture2D(sTex, vec2((bx + 3.0) / uSize.x, v)).rgb);
+      gl_FragColor = vec4(uv0.x, uv0.y, uv1.x, uv1.y);
+    }
+  )GLSL";
+
+static int RunGpuShaderPipe(
+    EmbedderState& st,
+    int out_w,
+    int out_h,
+    int total_frames,
+    const std::string& fx_frames_path,
+    const std::string& in_path,
+    const std::string& bg_slides_path,
+    const std::string& out_path) {
+  if (!eglMakeCurrent(st.display, st.main_surface, st.main_surface, st.main_ctx)) {
+    std::fprintf(stderr, "[SinhalaGpuPipe] eglMakeCurrent failed.\n");
+    return 51;
+  }
+
+  // Load per-frame 136-byte FX table (falls back to identity if omitted)
+  std::vector<GpuFxFrameParams> fx_table;
+  if (!fx_frames_path.empty()) {
+    std::ifstream fx_in(fx_frames_path, std::ios::binary | std::ios::ate);
+    if (!fx_in) {
+      std::fprintf(stderr, "[SinhalaGpuPipe] Cannot open fx-frames file: %s\n", fx_frames_path.c_str());
+      return 52;
+    }
+    std::streamsize sz = fx_in.tellg();
+    fx_in.seekg(0, std::ios::beg);
+    size_t count = static_cast<size_t>(sz) / sizeof(GpuFxFrameParams);
+    if (count > 0) {
+      fx_table.resize(count);
+      fx_in.read(reinterpret_cast<char*>(fx_table.data()), static_cast<std::streamsize>(count * sizeof(GpuFxFrameParams)));
+    }
+  }
+  if (fx_table.empty()) {
+    GpuFxFrameParams def = {};
+    def.contrast = 1.0f;
+    def.saturation = 1.0f;
+    def.wheel_gain_r = def.wheel_gain_g = def.wheel_gain_b = 1.0f;
+    def.bg_scale_x = def.bg_scale_y = def.bg_alpha = 1.0f;
+    fx_table.push_back(def);
+  }
+
+  // Optional static/slideshow raw RGBA slide file list (zero FFmpeg decode overhead!)
+  std::vector<std::string> slide_paths;
+  if (!bg_slides_path.empty()) {
+    std::ifstream sl_in(bg_slides_path);
+    std::string line;
+    while (std::getline(sl_in, line)) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+      if (!line.empty()) slide_paths.push_back(line);
+    }
+    if (slide_paths.empty()) {
+      std::fprintf(stderr, "[SinhalaGpuPipe] Empty bg-slides list: %s\n", bg_slides_path.c_str());
+      return 53;
+    }
+  }
 
   GLuint prim_prog = LinkGlProgram(kPrimaryVs, kPrimaryFs);
   GLuint blur_prog = LinkGlProgram(kSimpleVs, kBlurFs);
@@ -1360,6 +1525,547 @@ static int RunGpuShaderPipe(
   return frames_done > 0 ? 0 : 58;
 }
 
+// ============================================================================
+// Direct GPU FBO Capture + On-GPU Premultiplied Composite + On-GPU BT.709 NV12
+// (or On-GPU Straight-RGBA) -> Zero-Copy POSIX `/dev/shm` Ring Buffer!
+// ============================================================================
+
+enum class DirectCaptureMode {
+  kNone = 0,
+  kNv12 = 1,
+  kStraightRgba = 2,
+};
+
+struct DirectCaptureState {
+  DirectCaptureMode mode = DirectCaptureMode::kNone;
+  int out_w = 0;
+  int out_h = 0;
+  int total_frames = 0;
+  int blur_w = 64;
+  int blur_h = 64;
+
+  // POSIX Shared Memory mmap
+  int shm_fd = -1;
+  uint8_t* shm_ptr = nullptr;
+  size_t shm_size = 0;
+  size_t slot_bytes = 0;
+  uint32_t num_slots = 0;
+
+  // Optional static/slideshow BG slides & per-frame Mobile FX/ColorGrade table
+  std::vector<std::string> slide_paths;
+  std::vector<GpuFxFrameParams> fx_table;
+  std::vector<uint8_t> slide_buf;
+  int loaded_slide_idx = -1;
+
+  // GL programs & FBOs (created and used exclusively on Platform Thread's shared `cap_ctx`!)
+  GLuint prim_prog = 0;
+  GLuint blur_prog = 0;
+  GLuint comp_prog = 0;
+  GLuint overlay_prog = 0;
+  GLuint nv12_y_prog = 0;
+  GLuint nv12_uv_prog = 0;
+  GLuint straight_flip_prog = 0;
+
+  GLuint bg_tex = 0;
+  GLuint scene_fbo = 0, scene_tex = 0;
+  GLuint post_fbo = 0, post_tex = 0;
+  GLuint blur_fbo_a = 0, blur_tex_a = 0;
+  GLuint blur_fbo_b = 0, blur_tex_b = 0;
+  GLuint y_fbo = 0, y_tex = 0;
+  GLuint uv_fbo = 0, uv_tex = 0;
+  GLuint out_rgba_fbo = 0, out_rgba_tex = 0;
+
+  // Cached locations
+  GLint p_aPos = -1, p_aTex = -1, p_uTex = -1, p_uDim = -1, p_uFragAlpha = -1;
+  GLint p_uBrightness = -1, p_uContrast = -1, p_uSaturation = -1, p_uWarmth = -1;
+  GLint p_uFade = -1, p_uVignette = -1, p_uAspect = -1, p_uShaderFx = -1;
+  GLint p_uFxInt = -1, p_uFxTime = -1, p_uProTone = -1, p_uProDetail = -1;
+  GLint p_uWheelLift = -1, p_uWheelGain = -1, p_uSkinSmooth = -1;
+  GLint p_uBgScaleShift = -1, p_uBgRotRad = -1, p_uBgAspect = -1, p_uBgAlphaSkew = -1;
+
+  GLint b_aPos = -1, b_aTex = -1, b_uTex = -1, b_uStep = -1, b_uThresh = -1;
+  GLint c_aPos = -1, c_aTex = -1, c_uScene = -1, c_uBlur = -1, c_uMode = -1, c_uInt = -1, c_uTime = -1;
+  GLint o_aPos = -1, o_aTex = -1, o_uTex = -1;
+  GLint ny_aPos = -1, ny_aTex = -1, ny_uTex = -1, ny_uSize = -1;
+  GLint nu_aPos = -1, nu_aTex = -1, nu_uTex = -1, nu_uSize = -1;
+  GLint sf_aPos = -1, sf_aTex = -1, sf_uTex = -1;
+
+  bool gl_initialized = false;
+  uint64_t frames_captured = 0;
+};
+
+static bool InitDirectCapture(
+    EmbedderState& st,
+    DirectCaptureState& dc,
+    DirectCaptureMode mode,
+    int out_w,
+    int out_h,
+    int total_frames,
+    const std::string& shm_path,
+    uint32_t num_slots,
+    const std::string& fx_frames_path,
+    const std::string& bg_slides_path) {
+  if (st.cap_ctx == EGL_NO_CONTEXT || st.cap_surface == EGL_NO_SURFACE) {
+    std::fprintf(stderr, "[SinhalaDirectCap] Shared cap_ctx unavailable.\n");
+    return false;
+  }
+  if (mode == DirectCaptureMode::kNv12 && ((out_w % 4) != 0 || (out_h % 2) != 0)) {
+    std::fprintf(stderr, "[SinhalaDirectCap] NV12 requires width%%4==0 and height%%2==0 (got %dx%d).\n", out_w, out_h);
+    return false;
+  }
+
+  dc.mode = mode;
+  dc.out_w = out_w;
+  dc.out_h = out_h;
+  dc.total_frames = total_frames;
+  dc.blur_w = std::max(64, out_w / 2);
+  dc.blur_h = std::max(64, out_h / 2);
+  dc.num_slots = std::max<uint32_t>(1u, num_slots);
+  dc.slot_bytes = (mode == DirectCaptureMode::kNv12)
+                      ? (static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3u / 2u)
+                      : (static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u);
+  dc.shm_size = dc.slot_bytes * static_cast<size_t>(dc.num_slots);
+
+  dc.shm_fd = ::open(shm_path.c_str(), O_RDWR);
+  if (dc.shm_fd < 0) {
+    std::fprintf(stderr, "[SinhalaDirectCap] Cannot open shm file: %s\n", shm_path.c_str());
+    return false;
+  }
+  void* mapped = ::mmap(nullptr, dc.shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, dc.shm_fd, 0);
+  if (mapped == MAP_FAILED) {
+    std::fprintf(stderr, "[SinhalaDirectCap] mmap failed (%zu bytes) on %s\n", dc.shm_size, shm_path.c_str());
+    ::close(dc.shm_fd);
+    dc.shm_fd = -1;
+    return false;
+  }
+  dc.shm_ptr = static_cast<uint8_t*>(mapped);
+
+  // Load optional per-frame FX/ColorGrade binary table
+  if (!fx_frames_path.empty()) {
+    std::ifstream fx_in(fx_frames_path, std::ios::binary | std::ios::ate);
+    if (fx_in) {
+      std::streamsize sz = fx_in.tellg();
+      fx_in.seekg(0, std::ios::beg);
+      size_t count = static_cast<size_t>(sz) / sizeof(GpuFxFrameParams);
+      if (count > 0) {
+        dc.fx_table.resize(count);
+        fx_in.read(reinterpret_cast<char*>(dc.fx_table.data()),
+                   static_cast<std::streamsize>(count * sizeof(GpuFxFrameParams)));
+      }
+    }
+  }
+  if (dc.fx_table.empty()) {
+    GpuFxFrameParams def = {};
+    def.contrast = 1.0f;
+    def.saturation = 1.0f;
+    def.wheel_gain_r = def.wheel_gain_g = def.wheel_gain_b = 1.0f;
+    def.bg_scale_x = def.bg_scale_y = def.bg_alpha = 1.0f;
+    dc.fx_table.push_back(def);
+  }
+
+  // Load optional raw RGBA background slide list
+  if (!bg_slides_path.empty()) {
+    std::ifstream sl_in(bg_slides_path);
+    std::string line;
+    while (std::getline(sl_in, line)) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+      if (!line.empty()) dc.slide_paths.push_back(line);
+    }
+    if (!dc.slide_paths.empty()) {
+      dc.slide_buf.resize(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u);
+    }
+  }
+
+  // Bind Platform Thread's dedicated shared capture EGL context ONCE
+  if (!eglMakeCurrent(st.display, st.cap_surface, st.cap_surface, st.cap_ctx)) {
+    std::fprintf(stderr, "[SinhalaDirectCap] eglMakeCurrent(cap_ctx) failed.\n");
+    return false;
+  }
+
+  if (mode == DirectCaptureMode::kNv12) {
+    dc.nv12_y_prog = LinkGlProgram(kSimpleVs, kNv12YFs);
+    dc.nv12_uv_prog = LinkGlProgram(kSimpleVs, kNv12UvFs);
+    if (!dc.nv12_y_prog || !dc.nv12_uv_prog) return false;
+    dc.ny_aPos = glGetAttribLocation(dc.nv12_y_prog, "aPosition");
+    dc.ny_aTex = glGetAttribLocation(dc.nv12_y_prog, "aTexCoord");
+    dc.ny_uTex = glGetUniformLocation(dc.nv12_y_prog, "sTex");
+    dc.ny_uSize = glGetUniformLocation(dc.nv12_y_prog, "uSize");
+    dc.nu_aPos = glGetAttribLocation(dc.nv12_uv_prog, "aPosition");
+    dc.nu_aTex = glGetAttribLocation(dc.nv12_uv_prog, "aTexCoord");
+    dc.nu_uTex = glGetUniformLocation(dc.nv12_uv_prog, "sTex");
+    dc.nu_uSize = glGetUniformLocation(dc.nv12_uv_prog, "uSize");
+    if (!CreateFboTarget(out_w / 4, out_h, dc.y_fbo, dc.y_tex) ||
+        !CreateFboTarget(out_w / 4, out_h / 2, dc.uv_fbo, dc.uv_tex)) {
+      return false;
+    }
+
+    if (!dc.slide_paths.empty()) {
+      dc.prim_prog = LinkGlProgram(kPrimaryVs, kPrimaryFs);
+      dc.blur_prog = LinkGlProgram(kSimpleVs, kBlurFs);
+      dc.comp_prog = LinkGlProgram(kSimpleVs, kCompFs);
+      dc.overlay_prog = LinkGlProgram(kSimpleVs, kOverlayPremulFs);
+      if (!dc.prim_prog || !dc.blur_prog || !dc.comp_prog || !dc.overlay_prog) return false;
+      if (!CreateFboTarget(out_w, out_h, dc.scene_fbo, dc.scene_tex) ||
+          !CreateFboTarget(out_w, out_h, dc.post_fbo, dc.post_tex) ||
+          !CreateFboTarget(dc.blur_w, dc.blur_h, dc.blur_fbo_a, dc.blur_tex_a) ||
+          !CreateFboTarget(dc.blur_w, dc.blur_h, dc.blur_fbo_b, dc.blur_tex_b)) {
+        return false;
+      }
+      glGenTextures(1, &dc.bg_tex);
+      glBindTexture(GL_TEXTURE_2D, dc.bg_tex);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, out_w, out_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glBindTexture(GL_TEXTURE_2D, 0);
+
+      dc.p_aPos = glGetAttribLocation(dc.prim_prog, "aPosition");
+      dc.p_aTex = glGetAttribLocation(dc.prim_prog, "aTexCoord");
+      dc.p_uTex = glGetUniformLocation(dc.prim_prog, "sTexture");
+      dc.p_uDim = glGetUniformLocation(dc.prim_prog, "uDimAlpha");
+      dc.p_uFragAlpha = glGetUniformLocation(dc.prim_prog, "uFragAlpha");
+      dc.p_uBrightness = glGetUniformLocation(dc.prim_prog, "uBrightness");
+      dc.p_uContrast = glGetUniformLocation(dc.prim_prog, "uContrast");
+      dc.p_uSaturation = glGetUniformLocation(dc.prim_prog, "uSaturation");
+      dc.p_uWarmth = glGetUniformLocation(dc.prim_prog, "uWarmth");
+      dc.p_uFade = glGetUniformLocation(dc.prim_prog, "uFade");
+      dc.p_uVignette = glGetUniformLocation(dc.prim_prog, "uVignette");
+      dc.p_uAspect = glGetUniformLocation(dc.prim_prog, "uAspect");
+      dc.p_uShaderFx = glGetUniformLocation(dc.prim_prog, "uShaderFx");
+      dc.p_uFxInt = glGetUniformLocation(dc.prim_prog, "uFxIntensity");
+      dc.p_uFxTime = glGetUniformLocation(dc.prim_prog, "uFxTime");
+      dc.p_uProTone = glGetUniformLocation(dc.prim_prog, "uProTone");
+      dc.p_uProDetail = glGetUniformLocation(dc.prim_prog, "uProDetail");
+      dc.p_uWheelLift = glGetUniformLocation(dc.prim_prog, "uWheelLift");
+      dc.p_uWheelGain = glGetUniformLocation(dc.prim_prog, "uWheelGain");
+      dc.p_uSkinSmooth = glGetUniformLocation(dc.prim_prog, "uSkinSmooth");
+      dc.p_uBgScaleShift = glGetUniformLocation(dc.prim_prog, "uBgScaleShift");
+      dc.p_uBgRotRad = glGetUniformLocation(dc.prim_prog, "uBgRotRad");
+      dc.p_uBgAspect = glGetUniformLocation(dc.prim_prog, "uBgAspect");
+      dc.p_uBgAlphaSkew = glGetUniformLocation(dc.prim_prog, "uBgAlphaSkew");
+
+      dc.b_aPos = glGetAttribLocation(dc.blur_prog, "aPosition");
+      dc.b_aTex = glGetAttribLocation(dc.blur_prog, "aTexCoord");
+      dc.b_uTex = glGetUniformLocation(dc.blur_prog, "sTexture");
+      dc.b_uStep = glGetUniformLocation(dc.blur_prog, "uTexelStep");
+      dc.b_uThresh = glGetUniformLocation(dc.blur_prog, "uThreshold");
+
+      dc.c_aPos = glGetAttribLocation(dc.comp_prog, "aPosition");
+      dc.c_aTex = glGetAttribLocation(dc.comp_prog, "aTexCoord");
+      dc.c_uScene = glGetUniformLocation(dc.comp_prog, "sSceneTex");
+      dc.c_uBlur = glGetUniformLocation(dc.comp_prog, "sBlurTex");
+      dc.c_uMode = glGetUniformLocation(dc.comp_prog, "uMode");
+      dc.c_uInt = glGetUniformLocation(dc.comp_prog, "uIntensity");
+      dc.c_uTime = glGetUniformLocation(dc.comp_prog, "uTime");
+
+      dc.o_aPos = glGetAttribLocation(dc.overlay_prog, "aPosition");
+      dc.o_aTex = glGetAttribLocation(dc.overlay_prog, "aTexCoord");
+      dc.o_uTex = glGetUniformLocation(dc.overlay_prog, "sTex");
+    }
+  } else if (mode == DirectCaptureMode::kStraightRgba) {
+    dc.straight_flip_prog = LinkGlProgram(kSimpleVs, kStraightRgbaFlipFs);
+    if (!dc.straight_flip_prog) return false;
+    dc.sf_aPos = glGetAttribLocation(dc.straight_flip_prog, "aPosition");
+    dc.sf_aTex = glGetAttribLocation(dc.straight_flip_prog, "aTexCoord");
+    dc.sf_uTex = glGetUniformLocation(dc.straight_flip_prog, "sTex");
+    if (!CreateFboTarget(out_w, out_h, dc.out_rgba_fbo, dc.out_rgba_tex)) return false;
+  }
+
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  dc.gl_initialized = true;
+  st.direct_cap = &dc;
+  return true;
+}
+
+static bool CaptureDirectFrameToShm(
+    EmbedderState& st,
+    uint32_t frame_idx,
+    uint32_t slot_idx,
+    uint32_t flags) {
+  DirectCaptureState* dc = st.direct_cap;
+  if (!dc || !dc->gl_initialized || !dc->shm_ptr) return false;
+  if (slot_idx >= dc->num_slots) return false;
+
+  const bool skip_overlay = (flags & 1u) != 0;
+  const bool flutter_opaque = (flags & 2u) != 0;
+  if (!skip_overlay && st.color_tex == 0) return false;
+
+  static const float kQuadVerts[16] = {
+      -1.0f, -1.0f, 0.0f, 1.0f,
+       1.0f, -1.0f, 1.0f, 1.0f,
+      -1.0f,  1.0f, 0.0f, 0.0f,
+       1.0f,  1.0f, 1.0f, 0.0f,
+  };
+  static const float kFboVerts[16] = {
+      -1.0f, -1.0f, 0.0f, 0.0f,
+       1.0f, -1.0f, 1.0f, 0.0f,
+      -1.0f,  1.0f, 0.0f, 1.0f,
+       1.0f,  1.0f, 1.0f, 1.0f,
+  };
+
+  uint8_t* dst_ptr = dc->shm_ptr + static_cast<size_t>(slot_idx) * dc->slot_bytes;
+
+  if (dc->mode == DirectCaptureMode::kStraightRgba) {
+    glDisable(GL_BLEND);
+    glBindFramebuffer(GL_FRAMEBUFFER, dc->out_rgba_fbo);
+    glViewport(0, 0, dc->out_w, dc->out_h);
+    glUseProgram(dc->straight_flip_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, st.color_tex);
+    glUniform1i(dc->sf_uTex, 0);
+    glEnableVertexAttribArray(dc->sf_aPos);
+    glVertexAttribPointer(dc->sf_aPos, 2, GL_FLOAT, GL_FALSE, 16, kQuadVerts);
+    glEnableVertexAttribArray(dc->sf_aTex);
+    glVertexAttribPointer(dc->sf_aTex, 2, GL_FLOAT, GL_FALSE, 16, kQuadVerts + 2);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(dc->sf_aPos);
+    glDisableVertexAttribArray(dc->sf_aTex);
+    glReadPixels(0, 0, dc->out_w, dc->out_h, GL_RGBA, GL_UNSIGNED_BYTE, dst_ptr);
+    dc->frames_captured++;
+    return true;
+  }
+
+  // DIRECT_NV12 mode
+  GLuint final_tex = st.color_tex;
+  if (!flutter_opaque && !dc->slide_paths.empty()) {
+    const int slide_cnt = static_cast<int>(dc->slide_paths.size());
+    const int denom = std::max(1, dc->total_frames);
+    int slide_idx = (slide_cnt <= 1)
+                        ? 0
+                        : std::min(slide_cnt - 1,
+                                   static_cast<int>((static_cast<int64_t>(frame_idx) * slide_cnt) / denom));
+    if (slide_idx != dc->loaded_slide_idx) {
+      FILE* sf = std::fopen(dc->slide_paths[slide_idx].c_str(), "rb");
+      if (!sf || !ReadExactFile(sf, dc->slide_buf.data(), dc->slide_buf.size())) {
+        if (sf) std::fclose(sf);
+        return false;
+      }
+      std::fclose(sf);
+      glBindTexture(GL_TEXTURE_2D, dc->bg_tex);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, dc->out_w, dc->out_h,
+                      GL_RGBA, GL_UNSIGNED_BYTE, dc->slide_buf.data());
+      dc->loaded_slide_idx = slide_idx;
+    }
+
+    const GpuFxFrameParams& fp =
+        (static_cast<size_t>(frame_idx) < dc->fx_table.size()) ? dc->fx_table[frame_idx] : dc->fx_table.back();
+    const float short_side = std::max(1.0f, static_cast<float>(std::min(dc->out_w, dc->out_h)));
+    const float asp_x = static_cast<float>(dc->out_w) / short_side;
+    const float asp_y = static_cast<float>(dc->out_h) / short_side;
+
+    // Pass 1: Background Photo + 25 Mobile GLSL Shaders + 16-param Pro Grade + BgTransform
+    glDisable(GL_BLEND);
+    glBindFramebuffer(GL_FRAMEBUFFER, dc->scene_fbo);
+    glViewport(0, 0, dc->out_w, dc->out_h);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(dc->prim_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, dc->bg_tex);
+    glUniform1i(dc->p_uTex, 0);
+    glUniform1f(dc->p_uDim, fp.dim_alpha);
+    glUniform1f(dc->p_uFragAlpha, fp.bg_alpha);
+    glUniform1f(dc->p_uBrightness, fp.brightness);
+    glUniform1f(dc->p_uContrast, fp.contrast);
+    glUniform1f(dc->p_uSaturation, fp.saturation);
+    glUniform1f(dc->p_uWarmth, fp.warmth);
+    glUniform1f(dc->p_uFade, fp.fade);
+    glUniform1f(dc->p_uVignette, fp.vignette);
+    glUniform2f(dc->p_uAspect, asp_x, asp_y);
+    glUniform1f(dc->p_uShaderFx, fp.shader_fx);
+    glUniform1f(dc->p_uFxInt, fp.fx_intensity);
+    glUniform1f(dc->p_uFxTime, fp.time_sec);
+    glUniform4f(dc->p_uProTone, fp.highlights, fp.shadows, fp.clarity, fp.vibrance);
+    glUniform4f(dc->p_uProDetail, fp.sharpen, fp.grain, fp.hue_shift_rad, fp.tint);
+    glUniform3f(dc->p_uWheelLift, fp.wheel_lift_r, fp.wheel_lift_g, fp.wheel_lift_b);
+    glUniform3f(dc->p_uWheelGain, fp.wheel_gain_r, fp.wheel_gain_g, fp.wheel_gain_b);
+    glUniform1f(dc->p_uSkinSmooth, fp.skin_smooth);
+    glUniform4f(dc->p_uBgScaleShift, fp.bg_scale_x, fp.bg_scale_y, fp.bg_shift_x, fp.bg_shift_y);
+    glUniform1f(dc->p_uBgRotRad, fp.bg_rot_rad);
+    glUniform2f(dc->p_uBgAspect, asp_x, asp_y);
+    glUniform2f(dc->p_uBgAlphaSkew, fp.bg_alpha, fp.bg_skew_x);
+    glEnableVertexAttribArray(dc->p_aPos);
+    glVertexAttribPointer(dc->p_aPos, 2, GL_FLOAT, GL_FALSE, 16, kQuadVerts);
+    glEnableVertexAttribArray(dc->p_aTex);
+    glVertexAttribPointer(dc->p_aTex, 2, GL_FLOAT, GL_FALSE, 16, kQuadVerts + 2);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(dc->p_aPos);
+    glDisableVertexAttribArray(dc->p_aTex);
+
+    GLuint target_fbo = dc->scene_fbo;
+    final_tex = dc->scene_tex;
+
+    // Pass 1B: Multi-pass 2-FBO PingPongPostFx (modes 1..8, 0 GPU passes when inactive!)
+    const int pmode = static_cast<int>(fp.post_fx_mode + 0.5f);
+    if (pmode > 0 && fp.post_fx_int > 0.01f) {
+      const float inv_bw = 1.0f / static_cast<float>(dc->blur_w);
+      const float inv_bh = 1.0f / static_cast<float>(dc->blur_h);
+      auto run_blur = [&](GLuint src_t, GLuint dst_f, float sx, float sy, float thresh) {
+        glBindFramebuffer(GL_FRAMEBUFFER, dst_f);
+        glViewport(0, 0, dc->blur_w, dc->blur_h);
+        glUseProgram(dc->blur_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src_t);
+        glUniform1i(dc->b_uTex, 0);
+        glUniform2f(dc->b_uStep, sx, sy);
+        glUniform1f(dc->b_uThresh, thresh);
+        glEnableVertexAttribArray(dc->b_aPos);
+        glVertexAttribPointer(dc->b_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
+        glEnableVertexAttribArray(dc->b_aTex);
+        glVertexAttribPointer(dc->b_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisableVertexAttribArray(dc->b_aPos);
+        glDisableVertexAttribArray(dc->b_aTex);
+      };
+      if (pmode == 3) {
+        run_blur(dc->scene_tex, dc->blur_fbo_a, inv_bw * 3.2f, 0.0f, 0.58f);
+        run_blur(dc->blur_tex_a, dc->blur_fbo_b, inv_bw * 6.0f, inv_bh * 0.35f, 0.0f);
+      } else if (pmode == 4 || pmode == 8) {
+        const float spread = (pmode == 8) ? (1.8f + 1.8f * fp.post_fx_int) : 1.6f;
+        run_blur(dc->scene_tex, dc->blur_fbo_a, inv_bw * spread, 0.0f, 0.0f);
+        run_blur(dc->blur_tex_a, dc->blur_fbo_b, 0.0f, inv_bh * spread, 0.0f);
+        run_blur(dc->blur_tex_b, dc->blur_fbo_a, inv_bw * (spread * 1.5f), 0.0f, 0.0f);
+        run_blur(dc->blur_tex_a, dc->blur_fbo_b, 0.0f, inv_bh * (spread * 1.5f), 0.0f);
+      } else if (pmode == 5 || pmode == 7) {
+        run_blur(dc->scene_tex, dc->blur_fbo_a, inv_bw * 1.8f, 0.0f, 0.56f);
+        run_blur(dc->blur_tex_a, dc->blur_fbo_b, 0.0f, inv_bh * 1.8f, 0.0f);
+      } else {
+        const float thresh = (pmode == 1) ? 0.48f : 0.54f;
+        run_blur(dc->scene_tex, dc->blur_fbo_a, inv_bw * 1.5f, 0.0f, thresh);
+        run_blur(dc->blur_tex_a, dc->blur_fbo_b, 0.0f, inv_bh * 1.5f, 0.0f);
+        run_blur(dc->blur_tex_b, dc->blur_fbo_a, inv_bw * 2.8f, 0.0f, 0.0f);
+        run_blur(dc->blur_tex_a, dc->blur_fbo_b, 0.0f, inv_bh * 2.8f, 0.0f);
+      }
+      glBindFramebuffer(GL_FRAMEBUFFER, dc->post_fbo);
+      glViewport(0, 0, dc->out_w, dc->out_h);
+      glUseProgram(dc->comp_prog);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, dc->scene_tex);
+      glUniform1i(dc->c_uScene, 0);
+      glActiveTexture(GL_TEXTURE1);
+      glBindTexture(GL_TEXTURE_2D, dc->blur_tex_b);
+      glUniform1i(dc->c_uBlur, 1);
+      glUniform1f(dc->c_uMode, static_cast<float>(pmode));
+      glUniform1f(dc->c_uInt, fp.post_fx_int);
+      glUniform1f(dc->c_uTime, fp.time_sec);
+      glEnableVertexAttribArray(dc->c_aPos);
+      glVertexAttribPointer(dc->c_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
+      glEnableVertexAttribArray(dc->c_aTex);
+      glVertexAttribPointer(dc->c_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glDisableVertexAttribArray(dc->c_aPos);
+      glDisableVertexAttribArray(dc->c_aTex);
+      glActiveTexture(GL_TEXTURE1);
+      glBindTexture(GL_TEXTURE_2D, 0);
+      glActiveTexture(GL_TEXTURE0);
+      target_fbo = dc->post_fbo;
+      final_tex = dc->post_tex;
+    }
+
+    // Pass 2: Composite Flutter Skia premultiplied RGBA FBO (`st.color_tex`) ON TOP
+    // using EXACT Android `glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`!
+    if (!skip_overlay) {
+      glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
+      glViewport(0, 0, dc->out_w, dc->out_h);
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+      glUseProgram(dc->overlay_prog);
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, st.color_tex);
+      glUniform1i(dc->o_uTex, 0);
+      glEnableVertexAttribArray(dc->o_aPos);
+      glVertexAttribPointer(dc->o_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
+      glEnableVertexAttribArray(dc->o_aTex);
+      glVertexAttribPointer(dc->o_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glDisableVertexAttribArray(dc->o_aPos);
+      glDisableVertexAttribArray(dc->o_aTex);
+      glDisable(GL_BLEND);
+    }
+  }
+
+  // Pass 3: On-GPU ITU-R BT.709 RGBA -> NV12 (2.67x smaller than RGBA, 0 CPU swscale!)
+  const int y_w = dc->out_w / 4;
+  const int uv_h = dc->out_h / 2;
+  const size_t y_bytes = static_cast<size_t>(dc->out_w) * static_cast<size_t>(dc->out_h);
+
+  glDisable(GL_BLEND);
+  glBindFramebuffer(GL_FRAMEBUFFER, dc->y_fbo);
+  glViewport(0, 0, y_w, dc->out_h);
+  glUseProgram(dc->nv12_y_prog);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, final_tex);
+  glUniform1i(dc->ny_uTex, 0);
+  glUniform2f(dc->ny_uSize, static_cast<float>(dc->out_w), static_cast<float>(dc->out_h));
+  glEnableVertexAttribArray(dc->ny_aPos);
+  glVertexAttribPointer(dc->ny_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
+  if (dc->ny_aTex >= 0) {
+    glEnableVertexAttribArray(dc->ny_aTex);
+    glVertexAttribPointer(dc->ny_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
+  }
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDisableVertexAttribArray(dc->ny_aPos);
+  if (dc->ny_aTex >= 0) glDisableVertexAttribArray(dc->ny_aTex);
+  glReadPixels(0, 0, y_w, dc->out_h, GL_RGBA, GL_UNSIGNED_BYTE, dst_ptr);
+
+  glBindFramebuffer(GL_FRAMEBUFFER, dc->uv_fbo);
+  glViewport(0, 0, y_w, uv_h);
+  glUseProgram(dc->nv12_uv_prog);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, final_tex);
+  glUniform1i(dc->nu_uTex, 0);
+  glUniform2f(dc->nu_uSize, static_cast<float>(dc->out_w), static_cast<float>(dc->out_h));
+  glEnableVertexAttribArray(dc->nu_aPos);
+  glVertexAttribPointer(dc->nu_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
+  if (dc->nu_aTex >= 0) {
+    glEnableVertexAttribArray(dc->nu_aTex);
+    glVertexAttribPointer(dc->nu_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
+  }
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDisableVertexAttribArray(dc->nu_aPos);
+  if (dc->nu_aTex >= 0) glDisableVertexAttribArray(dc->nu_aTex);
+  glReadPixels(0, 0, y_w, uv_h, GL_RGBA, GL_UNSIGNED_BYTE, dst_ptr + y_bytes);
+
+  dc->frames_captured++;
+  return true;
+}
+
+static void DestroyDirectCapture(EmbedderState& st, DirectCaptureState& dc) {
+  st.direct_cap = nullptr;
+  if (dc.gl_initialized && st.display != EGL_NO_DISPLAY && st.cap_ctx != EGL_NO_CONTEXT) {
+    if (eglMakeCurrent(st.display, st.cap_surface, st.cap_surface, st.cap_ctx)) {
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      GLuint fbos[] = {dc.scene_fbo, dc.post_fbo, dc.blur_fbo_a, dc.blur_fbo_b,
+                       dc.y_fbo, dc.uv_fbo, dc.out_rgba_fbo};
+      for (GLuint f : fbos) {
+        if (f) glDeleteFramebuffers(1, &f);
+      }
+      GLuint texs[] = {dc.bg_tex, dc.scene_tex, dc.post_tex, dc.blur_tex_a, dc.blur_tex_b,
+                       dc.y_tex, dc.uv_tex, dc.out_rgba_tex};
+      for (GLuint t : texs) {
+        if (t) glDeleteTextures(1, &t);
+      }
+      GLuint progs[] = {dc.prim_prog, dc.blur_prog, dc.comp_prog, dc.overlay_prog,
+                        dc.nv12_y_prog, dc.nv12_uv_prog, dc.straight_flip_prog};
+      for (GLuint p : progs) {
+        if (p) glDeleteProgram(p);
+      }
+      eglMakeCurrent(st.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    dc.gl_initialized = false;
+  }
+  if (dc.shm_ptr && dc.shm_ptr != MAP_FAILED) {
+    ::munmap(dc.shm_ptr, dc.shm_size);
+    dc.shm_ptr = nullptr;
+  }
+  if (dc.shm_fd >= 0) {
+    ::close(dc.shm_fd);
+    dc.shm_fd = -1;
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1372,6 +2078,10 @@ int main(int argc, char** argv) {
   bool probe_gpu = false;
   bool allow_sw = false;
   bool gpu_shader_pipe = false;
+  std::string direct_mode_str;
+  std::string shm_path;
+  uint32_t shm_slots = 4;
+  double pixel_ratio = 1.0;
   int total_frames = 0;
   std::string fx_frames_path;
   std::string in_path;
@@ -1388,6 +2098,14 @@ int main(int argc, char** argv) {
       allow_sw = true;
     } else if (a == "--gpu-shader-pipe") {
       gpu_shader_pipe = true;
+    } else if (a.rfind("--direct-mode=", 0) == 0) {
+      direct_mode_str = a.substr(14);
+    } else if (a.rfind("--shm-path=", 0) == 0) {
+      shm_path = a.substr(11);
+    } else if (a.rfind("--shm-slots=", 0) == 0) {
+      shm_slots = static_cast<uint32_t>(std::max(1, std::stoi(a.substr(12))));
+    } else if (a.rfind("--pixel-ratio=", 0) == 0) {
+      pixel_ratio = std::max(0.25, std::stod(a.substr(14)));
     } else if (a.rfind("--assets-dir=", 0) == 0) {
       assets_dir = a.substr(13);
     } else if (a.rfind("--icu-data=", 0) == 0) {
@@ -1453,6 +2171,25 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Usage: %s --assets-dir=<dir> --icu-data=<path> [--probe-gpu] [--allow-sw-gpu]\n", argv[0]);
     DestroyEgl(st);
     return 2;
+  }
+
+  DirectCaptureState direct_cap_state;
+  if (!direct_mode_str.empty() && !shm_path.empty()) {
+    DirectCaptureMode dm = DirectCaptureMode::kNone;
+    if (direct_mode_str == "nv12") dm = DirectCaptureMode::kNv12;
+    else if (direct_mode_str == "straight_rgba") dm = DirectCaptureMode::kStraightRgba;
+    if (dm != DirectCaptureMode::kNone) {
+      if (!InitDirectCapture(
+              st, direct_cap_state, dm,
+              static_cast<int>(win_w), static_cast<int>(win_h),
+              total_frames, shm_path, shm_slots,
+              fx_frames_path, bg_slides_path)) {
+        std::fprintf(stderr, "[SinhalaGpuEmbedder] DirectCapture init failed.\n");
+        DestroyDirectCapture(st, direct_cap_state);
+        DestroyEgl(st);
+        return 59;
+      }
+    }
   }
 
   // Configure Flutter OpenGL Renderer backed by NVIDIA T4 EGL
@@ -1521,8 +2258,8 @@ int main(int argc, char** argv) {
     return 11;
   }
 
-  // Notify display & initial window metrics (root surface stays tiny; RepaintBoundary.toImage()
-  // renders the full 1080x1920 stage directly on the NVIDIA T4 GPU!)
+  // Notify display & initial window metrics (in Direct Capture mode, root FBO IS the
+  // full 1080x1920 render target at `pixel_ratio = outW / stageW`, ZERO toImage() copy!)
   FlutterEngineDisplay disp = {};
   disp.struct_size = sizeof(FlutterEngineDisplay);
   disp.display_id = 0;
@@ -1530,7 +2267,7 @@ int main(int argc, char** argv) {
   disp.refresh_rate = 120.0;
   disp.width = win_w;
   disp.height = win_h;
-  disp.device_pixel_ratio = 1.0;
+  disp.device_pixel_ratio = pixel_ratio;
   FlutterEngineNotifyDisplayUpdate(
       engine, kFlutterEngineDisplaysUpdateTypeStartup, &disp, 1);
 
@@ -1538,7 +2275,7 @@ int main(int argc, char** argv) {
   metrics.struct_size = sizeof(FlutterWindowMetricsEvent);
   metrics.width = win_w;
   metrics.height = win_h;
-  metrics.pixel_ratio = 1.0;
+  metrics.pixel_ratio = pixel_ratio;
   metrics.display_id = 0;
   metrics.view_id = 0;
   FlutterEngineSendWindowMetricsEvent(engine, &metrics);
@@ -1600,6 +2337,7 @@ int main(int argc, char** argv) {
 
   FlutterEngineDeinitialize(engine);
   FlutterEngineShutdown(engine);
+  DestroyDirectCapture(st, direct_cap_state);
   DestroyEgl(st);
   return 0;
 }
