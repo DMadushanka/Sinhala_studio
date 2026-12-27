@@ -180,14 +180,16 @@ def ensure_linux_gpu_embedder(
          matching the exact Flutter Engine revision in `skia_kernel_meta.json`
       3. `icudtl.dat` (reused from `flutter_tester` dir or downloaded cleanly)
     """
+    meta = _read_local_meta(worker_dir)
+    want_bin_sha = str(meta.get("gpuEmbedderSha256") or "").lower()
     existing_bin, existing_icu = find_gpu_embedder(worker_dir)
     if existing_bin and existing_icu:
-        return existing_bin, existing_icu
+        if not want_bin_sha or _sha256_file(existing_bin) == want_bin_sha:
+            return existing_bin, existing_icu
 
     if not sys.platform.startswith("linux"):
         raise RuntimeError("GPU EGL embedder is supported on Linux x64 only.")
 
-    meta = _read_local_meta(worker_dir)
     rev = _active_engine_rev(worker_dir)
     embedder_zip_url = str(meta.get("embedderZipUrl") or "").strip() or (
         f"https://storage.googleapis.com/flutter_infra_release/flutter/{rev}/linux-x64/linux-x64-embedder.zip"
@@ -195,7 +197,6 @@ def ensure_linux_gpu_embedder(
     gpu_bin_url = str(meta.get("gpuEmbedderUrl") or "").strip() or (
         f"{release_base.rstrip('/')}/sinhala_gpu_embedder"
     )
-    want_bin_sha = str(meta.get("gpuEmbedderSha256") or "").lower()
 
     dest = _default_gpu_embedder_dir(worker_dir)
     os.makedirs(dest, exist_ok=True)
