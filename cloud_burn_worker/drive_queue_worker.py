@@ -1328,8 +1328,9 @@ def _ensure_colab_native_skia_ready(
             flutter_native_renderer.ensure_linux_gpu_embedder(wdir)
             gprobe = flutter_native_renderer.probe_gpu_embedder(wdir, force=True)
             if gprobe.get("available") and gprobe.get("hwGpu"):
+                aot_tag = " [Release AOT Native x64]" if gprobe.get("aotMode") else ""
                 print(
-                    f"⚡ TRUE GPU Flutter Skia EGL Embedder ACTIVE: "
+                    f"⚡ TRUE GPU Flutter Skia EGL Embedder ACTIVE{aot_tag}: "
                     f"{gprobe.get('vendor')} · {gprobe.get('renderer')} ({gprobe.get('version')})!"
                 )
             else:

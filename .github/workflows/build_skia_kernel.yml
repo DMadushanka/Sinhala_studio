@@ -119,6 +119,60 @@ jobs:
           chmod +x /tmp/embedder_sdk/sinhala_gpu_embedder
           ls -lh /tmp/embedder_sdk/sinhala_gpu_embedder
 
+          # 4B. Build True Release AOT Native x86-64 Bundle (`libapp.so` + Release `libflutter_engine.so`)!
+          AOT_READY=0
+          SDK_ROOT_PRODUCT="$FLUTTER_ROOT/bin/cache/artifacts/engine/common/flutter_patched_sdk_product"
+          AOT_TAG="$ENGINE_REV"
+          ARDERA_BASE="https://github.com/ardera/flutter-ci/releases/download/engine/${AOT_TAG}"
+          if ! curl -sfIL "${ARDERA_BASE}/engine-x64-generic-release.tar.xz" >/dev/null 2>&1 && [ -n "$CONTENT_HASH" ]; then
+            AOT_TAG="$CONTENT_HASH"
+            ARDERA_BASE="https://github.com/ardera/flutter-ci/releases/download/engine/${AOT_TAG}"
+          fi
+          if [ -d "$SDK_ROOT_PRODUCT" ] && curl -sfIL "${ARDERA_BASE}/engine-x64-generic-release.tar.xz" >/dev/null 2>&1; then
+            echo "Building Release AOT (libapp.so + engine-x64-generic-release.tar.xz) for ${AOT_TAG}..."
+            mkdir -p /tmp/embedder_aot /tmp/aot_tools
+            curl -sSL "${ARDERA_BASE}/engine-x64-generic-release.tar.xz" -o /tmp/engine-x64-generic-release.tar.xz
+            curl -sSL "${ARDERA_BASE}/gen-snapshot-Linux-X64-x64-generic-release.tar.xz" -o /tmp/aot_tools/gen_snapshot.tar.xz
+            tar -xJf /tmp/engine-x64-generic-release.tar.xz -C /tmp/embedder_aot
+            tar -xJf /tmp/aot_tools/gen_snapshot.tar.xz -C /tmp/aot_tools
+            GEN_SNAP="$(find /tmp/aot_tools -maxdepth 3 -type f -name 'gen_snapshot*' ! -name '*.tar.xz' | head -n 1)"
+            chmod +x "$GEN_SNAP" /tmp/embedder_aot/libflutter_engine.so
+            cp /tmp/embedder_sdk/sinhala_gpu_embedder /tmp/embedder_aot/sinhala_gpu_embedder
+            cp "$ICUDTL" /tmp/embedder_aot/icudtl.dat
+
+            cd /tmp/skia_build
+            "$DART_RT" "$FE_SNAP" \
+              --sdk-root "$SDK_ROOT_PRODUCT" \
+              --target=flutter \
+              --aot \
+              --tfa \
+              --target-os=linux \
+              -Ddart.vm.product=true \
+              --no-print-incremental-dependencies \
+              --packages /tmp/skia_build/.dart_tool/package_config.json \
+              --output-dill /tmp/app_aot.dill \
+              /tmp/skia_build/lib/cloud_native_renderer_main.dart
+
+            "$GEN_SNAP" \
+              --deterministic \
+              --snapshot_kind=app-aot-elf \
+              --elf=/tmp/embedder_aot/libapp.so \
+              --strip \
+              /tmp/app_aot.dill
+            chmod +x /tmp/embedder_aot/libapp.so
+            ls -lh /tmp/embedder_aot/libapp.so /tmp/embedder_aot/libflutter_engine.so
+
+            set +e
+            AOT_PROBE="$(LD_LIBRARY_PATH=/tmp/embedder_aot /tmp/embedder_aot/sinhala_gpu_embedder --probe-gpu 2>&1)"
+            set -e
+            echo "AOT_PROBE: $AOT_PROBE"
+            echo "$AOT_PROBE" | grep -q "AOT_MODE=1"
+            AOT_READY=1
+            echo "✅ True Release AOT Native x86-64 bundle built & verified (AOT_MODE=1)!"
+          else
+            echo "::warning::Release AOT engine not available for ${ENGINE_REV}; falling back to JIT GPU embedder."
+          fi
+
           # 5. End-to-End 1080x1920 Pixel Verification Test of sinhala_gpu_embedder!
           cp /tmp/cloud_renderer.dill /tmp/embedder_sdk/cloud_renderer.dill
           set +e
@@ -435,14 +489,22 @@ jobs:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
 
-          # 5D. Option 2 Direct GPU FBO Capture + On-GPU Composite/Shaders/NV12 + Straight-RGBA SHM Pixel E2E Tests!
-          python3 - <<PY
+          # 5D. Option 2 + Speedup (#1 Release AOT + #2 Per-Layer GPU Cache + #3 Single NV12 & 4-Slot SHM Ring) E2E Tests!
+          AOT_READY_ENV="$AOT_READY" python3 - <<PY
           import os, shutil, subprocess, sys, tempfile
           from PIL import Image
           sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "cloud_burn_worker"))
           import burner, flutter_native_renderer as fnr
 
-          os.environ["SINHALA_GPU_EMBEDDER_BIN"] = "/tmp/embedder_sdk/sinhala_gpu_embedder"
+          expect_aot = os.environ.get("AOT_READY_ENV") == "1"
+          if expect_aot:
+              os.environ["SINHALA_GPU_EMBEDDER_BIN"] = "/tmp/embedder_aot/sinhala_gpu_embedder"
+              os.environ["SINHALA_AOT_ELF_PATH"] = "/tmp/embedder_aot/libapp.so"
+              test_wdir = "/tmp/embedder_aot"
+          else:
+              os.environ["SINHALA_GPU_EMBEDDER_BIN"] = "/tmp/embedder_sdk/sinhala_gpu_embedder"
+              os.environ.pop("SINHALA_AOT_ELF_PATH", None)
+              test_wdir = "/tmp/embedder_sdk"
           os.environ["SINHALA_ALLOW_SW_GPU_EMBEDDER"] = "1"
           fnr._GPU_EMBEDDER_PROBE_CACHE.clear()
 
@@ -493,6 +555,8 @@ jobs:
               res1 = burner.burn_manifest(m1, {"img0": bg_png}, out1)
               print("5D-1 Direct NV12+Bloom result:", res1["renderStats"])
               assert res1["renderStats"].get("directMode") == "nv12", res1["renderStats"]
+              if expect_aot:
+                  assert res1["renderStats"].get("aotMode") is True, f"Expected Release AOT active, got {res1['renderStats']}"
               dec1 = decode_frame_png(out1, "nv12_bloom")
               top1 = dec1.getpixel((w // 2, 20))
               bot1 = dec1.getpixel((w // 2, h - 14))
@@ -578,13 +642,15 @@ jobs:
                   },
                   asset_paths={},
                   on_frame=lambda idx, fw, fh, data: frames_ds.__setitem__(idx, (fw, fh, bytes(data))),
-                  worker_dir="/tmp/embedder_sdk",
+                  worker_dir=test_wdir,
                   num_workers=2,
                   fallback_font_path="/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
                   direct_mode="straight_rgba",
               )
               print("5D-4 Direct Straight-RGBA SHM stats:", stats_ds)
               assert stats_ds.get("directMode") == "straight_rgba", stats_ds
+              if expect_aot:
+                  assert stats_ds.get("aotMode") is True, stats_ds
               assert stats_ds.get("framesWritten") == 4, stats_ds
               _, _, raw_ds = frames_ds[0]
               straight_hits = 0
@@ -655,6 +721,8 @@ jobs:
               print("5D-5 Turbo Zoom 3-worker stats:", res5["renderStats"])
               assert res5["renderStats"].get("directMode") == "nv12", res5["renderStats"]
               assert res5["renderStats"].get("workers") == 3, res5["renderStats"]
+              if expect_aot:
+                  assert res5["renderStats"].get("aotMode") is True, res5["renderStats"]
               zoom_dir = os.path.join(tmp, "zoom_frames")
               os.makedirs(zoom_dir, exist_ok=True)
               subprocess.run([
@@ -696,13 +764,26 @@ jobs:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
 
-          # 6. Compress cloud_renderer.dill.xz & write skia_kernel_meta.json
+          # 6. Compress cloud_renderer.dill.xz + libapp.so.xz & write skia_kernel_meta.json
           xz -6 -T0 -c /tmp/cloud_renderer.dill > /tmp/cloud_renderer.dill.xz
           SHA256="$(sha256sum /tmp/cloud_renderer.dill.xz | awk '{print $1}')"
           SIZE="$(stat -c%s /tmp/cloud_renderer.dill.xz)"
           GPU_SHA256="$(sha256sum /tmp/embedder_sdk/sinhala_gpu_embedder | awk '{print $1}')"
           GPU_SIZE="$(stat -c%s /tmp/embedder_sdk/sinhala_gpu_embedder)"
           FLUTTER_VER="$(flutter --version --machine | python3 -c 'import json,sys; print(json.load(sys.stdin).get("frameworkVersion",""))')"
+
+          AOT_ELF_SHA256=""
+          AOT_ELF_SIZE="0"
+          REL_ENG_SHA256=""
+          REL_ENG_SIZE="0"
+          if [ "$AOT_READY" = "1" ] && [ -f /tmp/embedder_aot/libapp.so ]; then
+            xz -6 -T0 -c /tmp/embedder_aot/libapp.so > /tmp/libapp.so.xz
+            AOT_ELF_SHA256="$(sha256sum /tmp/libapp.so.xz | awk '{print $1}')"
+            AOT_ELF_SIZE="$(stat -c%s /tmp/libapp.so.xz)"
+            REL_ENG_SHA256="$(sha256sum /tmp/engine-x64-generic-release.tar.xz | awk '{print $1}')"
+            REL_ENG_SIZE="$(stat -c%s /tmp/engine-x64-generic-release.tar.xz)"
+            ls -lh /tmp/libapp.so.xz /tmp/engine-x64-generic-release.tar.xz
+          fi
 
           python3 - <<PY
           import json
@@ -719,26 +800,34 @@ jobs:
               "gpuEmbedderSha256": "${GPU_SHA256}",
               "gpuEmbedderSize": int("${GPU_SIZE}"),
           }
+          if "${AOT_READY}" == "1" and "${AOT_ELF_SHA256}":
+              meta["aotElfUrl"] = f"{rel}/libapp.so.xz"
+              meta["aotElfSha256"] = "${AOT_ELF_SHA256}"
+              meta["aotElfSize"] = int("${AOT_ELF_SIZE}")
+              meta["releaseEngineUrl"] = f"{rel}/engine-x64-generic-release.tar.xz"
+              meta["releaseEngineSha256"] = "${REL_ENG_SHA256}"
+              meta["releaseEngineSize"] = int("${REL_ENG_SIZE}")
           with open("/tmp/skia_kernel_meta.json", "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           print(json.dumps(meta, indent=2))
           PY
 
-      - name: Publish cloud_renderer.dill.xz, sinhala_gpu_embedder & metadata to Release
+      - name: Publish cloud_renderer.dill.xz, libapp.so.xz, Release Engine & metadata to Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          UPLOAD_FILES=(
+            /tmp/cloud_renderer.dill.xz
+            /tmp/embedder_sdk/sinhala_gpu_embedder
+            /tmp/skia_kernel_meta.json
+          )
+          if [ -f /tmp/libapp.so.xz ] && [ -f /tmp/engine-x64-generic-release.tar.xz ]; then
+            UPLOAD_FILES+=(/tmp/libapp.so.xz /tmp/engine-x64-generic-release.tar.xz)
+          fi
           if gh release view skia-kernel >/dev/null 2>&1; then
-            gh release upload skia-kernel \
-              /tmp/cloud_renderer.dill.xz \
-              /tmp/embedder_sdk/sinhala_gpu_embedder \
-              /tmp/skia_kernel_meta.json \
-              --clobber
+            gh release upload skia-kernel "${UPLOAD_FILES[@]}" --clobber
           else
-            gh release create skia-kernel \
-              /tmp/cloud_renderer.dill.xz \
-              /tmp/embedder_sdk/sinhala_gpu_embedder \
-              /tmp/skia_kernel_meta.json \
+            gh release create skia-kernel "${UPLOAD_FILES[@]}" \
               --title "Sinhala Studio Native Skia + GPU EGL Cloud Kernel" \
-              --notes "Auto-built Native Flutter C++ Skia kernel + Headless NVIDIA T4 GPU EGL Embedder for Google Colab."
+              --notes "Auto-built Native Flutter C++ Skia Release AOT + Headless NVIDIA T4 GPU EGL Embedder for Google Colab."
           fi

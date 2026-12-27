@@ -29,6 +29,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -136,8 +137,15 @@ def _default_gpu_embedder_dir(worker_dir: Optional[str] = None) -> str:
     return os.path.join(base, f"flutter_gpu_embedder_{rev[:10]}")
 
 
+def _default_aot_embedder_dir(worker_dir: Optional[str] = None) -> str:
+    base = worker_dir or os.path.dirname(os.path.abspath(__file__))
+    rev = _active_engine_rev(worker_dir)
+    return os.path.join(base, f"flutter_gpu_aot_{rev[:10]}")
+
+
 def find_gpu_embedder(worker_dir: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    """Returns (sinhala_gpu_embedder_bin, icudtl_dat_path) if installed locally on Linux."""
+    """Returns (sinhala_gpu_embedder_bin, icudtl_dat_path) if installed locally on Linux.
+    Prefers true Release AOT (`flutter_gpu_aot_<rev>`) when available!"""
     if not sys.platform.startswith("linux"):
         return None, None
 
@@ -151,25 +159,62 @@ def find_gpu_embedder(worker_dir: Optional[str] = None) -> Tuple[Optional[str], 
             return env_bin, icu
 
     rev = _active_engine_rev(worker_dir)
-    candidates: List[str] = []
-    if worker_dir:
-        candidates.append(os.path.join(worker_dir, f"flutter_gpu_embedder_{rev[:10]}"))
-        candidates.append(os.path.join(worker_dir, "flutter_gpu_embedder"))
+    disable_aot = os.environ.get("SINHALA_DISABLE_AOT", "").strip() == "1"
     here = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(os.path.join(here, f"flutter_gpu_embedder_{rev[:10]}"))
-    candidates.append(os.path.join(here, "flutter_gpu_embedder"))
-    candidates.append(f"/content/sinhala_studio_worker/flutter_gpu_embedder_{rev[:10]}")
+    candidates: List[Tuple[str, bool]] = []
+    if not disable_aot:
+        if worker_dir:
+            candidates.append((os.path.join(worker_dir, f"flutter_gpu_aot_{rev[:10]}"), True))
+            candidates.append((os.path.join(worker_dir, "flutter_gpu_aot"), True))
+        candidates.append((os.path.join(here, f"flutter_gpu_aot_{rev[:10]}"), True))
+        candidates.append((os.path.join(here, "flutter_gpu_aot"), True))
+        candidates.append((f"/content/sinhala_studio_worker/flutter_gpu_aot_{rev[:10]}", True))
+
+    if worker_dir:
+        candidates.append((os.path.join(worker_dir, f"flutter_gpu_embedder_{rev[:10]}"), False))
+        candidates.append((os.path.join(worker_dir, "flutter_gpu_embedder"), False))
+    candidates.append((os.path.join(here, f"flutter_gpu_embedder_{rev[:10]}"), False))
+    candidates.append((os.path.join(here, "flutter_gpu_embedder"), False))
+    candidates.append((f"/content/sinhala_studio_worker/flutter_gpu_embedder_{rev[:10]}", False))
 
     _, fallback_icu = find_flutter_tester(worker_dir)
-    for d in candidates:
+    for d, needs_aot_elf in candidates:
         bin_p = os.path.join(d, "sinhala_gpu_embedder")
         eng_so = os.path.join(d, "libflutter_engine.so")
         icu_p = os.path.join(d, "icudtl.dat")
         if not os.path.isfile(icu_p) and fallback_icu:
             icu_p = fallback_icu
+        if needs_aot_elf and not os.path.isfile(os.path.join(d, "libapp.so")):
+            continue
         if os.path.isfile(bin_p) and os.path.isfile(eng_so) and icu_p and os.path.isfile(icu_p):
             return bin_p, icu_p
     return None, None
+
+
+def _download_file_verified(url: str, dest_path: str, want_sha256: str = "", timeout: int = 60) -> None:
+    tmp = dest_path + ".tmp"
+    last_err: Optional[Exception] = None
+    for att in range(4):
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"}
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out, length=1024 * 1024)
+            last_err = None
+            break
+        except Exception as err:
+            last_err = err
+            if att < 3:
+                time.sleep(1.5 * (att + 1))
+    if last_err is not None:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise last_err
+    if want_sha256 and _sha256_file(tmp) != want_sha256.lower():
+        os.remove(tmp)
+        raise RuntimeError(f"SHA-256 mismatch downloading {os.path.basename(dest_path)}")
+    os.replace(tmp, dest_path)
 
 
 def ensure_linux_gpu_embedder(
@@ -178,34 +223,115 @@ def ensure_linux_gpu_embedder(
 ) -> Tuple[str, str]:
     """
     On Linux x64 (Google Colab T4), downloads:
-      1. `sinhala_gpu_embedder` (~60 KB prebuilt C++ NVIDIA EGL Flutter embedder from GitHub Release)
-      2. Google's official `linux-x64-embedder.zip` (`libflutter_engine.so`, ~15 MB, ~0.8s on Colab)
-         matching the exact Flutter Engine revision in `skia_kernel_meta.json`
-      3. `icudtl.dat` (reused from `flutter_tester` dir or downloaded cleanly)
+      - Preferred: **True Release AOT** bundle (~10 MB total!) from Release `skia-kernel`:
+        1. `engine-x64-generic-release.tar.xz` (`libflutter_engine.so` Release AOT, 5.6 MB)
+        2. `libapp.so.xz` (native x86-64 AOT compiled Dart renderer, ~4 MB)
+        3. `sinhala_gpu_embedder` (~110 KB C++ NVIDIA EGL Flutter embedder)
+        4. `icudtl.dat`
+      - Fallback: Debug JIT `linux-x64-embedder.zip` + `cloud_renderer.dill.xz`.
     """
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("GPU EGL embedder is supported on Linux x64 only.")
+
     meta = _read_local_meta(worker_dir)
     want_bin_sha = str(meta.get("gpuEmbedderSha256") or "").lower()
+    rel_eng_url = str(meta.get("releaseEngineUrl") or "").strip()
+    rel_eng_sha = str(meta.get("releaseEngineSha256") or "").lower()
+    aot_elf_url = str(meta.get("aotElfUrl") or "").strip()
+    aot_elf_sha = str(meta.get("aotElfSha256") or "").lower()
+    want_aot = bool(
+        rel_eng_url
+        and aot_elf_url
+        and os.environ.get("SINHALA_DISABLE_AOT", "").strip() != "1"
+    )
+    gpu_bin_url = str(meta.get("gpuEmbedderUrl") or "").strip() or (
+        f"{release_base.rstrip('/')}/sinhala_gpu_embedder"
+    )
+    bust = int(time.time())
+
+    # 1. Preferred fast path: True Release AOT (`libapp.so` + Release `libflutter_engine.so`)!
+    if want_aot:
+        try:
+            dest_aot = _default_aot_embedder_dir(worker_dir)
+            os.makedirs(dest_aot, exist_ok=True)
+            bin_p = os.path.join(dest_aot, "sinhala_gpu_embedder")
+            eng_p = os.path.join(dest_aot, "libflutter_engine.so")
+            app_so_p = os.path.join(dest_aot, "libapp.so")
+            app_xz_p = os.path.join(dest_aot, "libapp.so.xz")
+            eng_xz_p = os.path.join(dest_aot, "engine-x64-generic-release.tar.xz")
+            icu_p = os.path.join(dest_aot, "icudtl.dat")
+
+            # 1a. Release libflutter_engine.so (AOT)
+            need_eng = not (
+                os.path.isfile(eng_p)
+                and os.path.getsize(eng_p) > 1024 * 1024
+                and (not rel_eng_sha or (os.path.isfile(eng_xz_p) and _sha256_file(eng_xz_p) == rel_eng_sha))
+            )
+            if need_eng:
+                _download_file_verified(f"{rel_eng_url}?t={bust}", eng_xz_p, rel_eng_sha, timeout=90)
+                with tarfile.open(eng_xz_p, mode="r:xz") as tf:
+                    for m in tf.getmembers():
+                        if os.path.basename(m.name) == "libflutter_engine.so":
+                            src = tf.extractfile(m)
+                            if src is not None:
+                                tmp_eng = eng_p + ".tmp"
+                                with src, open(tmp_eng, "wb") as dst:
+                                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                                os.chmod(tmp_eng, 0o755)
+                                os.replace(tmp_eng, eng_p)
+                                break
+
+            # 1b. Native x86-64 AOT compiled Dart app (`libapp.so`)
+            need_app = not (
+                os.path.isfile(app_so_p)
+                and os.path.getsize(app_so_p) > 512 * 1024
+                and (not aot_elf_sha or (os.path.isfile(app_xz_p) and _sha256_file(app_xz_p) == aot_elf_sha))
+            )
+            if need_app:
+                _download_file_verified(f"{aot_elf_url}?t={bust}", app_xz_p, aot_elf_sha, timeout=90)
+                tmp_app = app_so_p + ".tmp"
+                with lzma.open(app_xz_p, "rb") as fin, open(tmp_app, "wb") as fout:
+                    shutil.copyfileobj(fin, fout, length=1024 * 1024)
+                os.chmod(tmp_app, 0o755)
+                os.replace(tmp_app, app_so_p)
+
+            # 1c. Prebuilt sinhala_gpu_embedder binary
+            need_bin = not (
+                os.path.isfile(bin_p)
+                and os.path.getsize(bin_p) > 10240
+                and (not want_bin_sha or _sha256_file(bin_p) == want_bin_sha)
+            )
+            if need_bin:
+                _download_file_verified(f"{gpu_bin_url}?t={bust}", bin_p, want_bin_sha, timeout=45)
+                os.chmod(bin_p, 0o755)
+
+            # 1d. icudtl.dat
+            if not os.path.isfile(icu_p):
+                _, existing_icu = find_flutter_tester(worker_dir)
+                if not existing_icu:
+                    _, existing_icu = ensure_linux_flutter_tester(worker_dir)
+                if existing_icu and os.path.isfile(existing_icu):
+                    shutil.copy2(existing_icu, icu_p)
+
+            if all(os.path.isfile(p) for p in (bin_p, eng_p, app_so_p, icu_p)):
+                _GPU_EMBEDDER_PROBE_CACHE.clear()
+                return bin_p, icu_p
+        except Exception as aot_err:
+            print(f"⚠️ Release AOT auto-setup note ({aot_err}); falling back to JIT GPU embedder...", flush=True)
+
+    # 2. Fallback: Debug JIT embedder (`linux-x64-embedder.zip` + `cloud_renderer.dill`)
     existing_bin, existing_icu = find_gpu_embedder(worker_dir)
     if existing_bin and existing_icu:
         if not want_bin_sha or _sha256_file(existing_bin) == want_bin_sha:
             return existing_bin, existing_icu
 
-    if not sys.platform.startswith("linux"):
-        raise RuntimeError("GPU EGL embedder is supported on Linux x64 only.")
-
     rev = _active_engine_rev(worker_dir)
     embedder_zip_url = str(meta.get("embedderZipUrl") or "").strip() or (
         f"https://storage.googleapis.com/flutter_infra_release/flutter/{rev}/linux-x64/linux-x64-embedder.zip"
     )
-    gpu_bin_url = str(meta.get("gpuEmbedderUrl") or "").strip() or (
-        f"{release_base.rstrip('/')}/sinhala_gpu_embedder"
-    )
-
     dest = _default_gpu_embedder_dir(worker_dir)
     os.makedirs(dest, exist_ok=True)
-    bust = int(time.time())
 
-    # 1. Download libflutter_engine.so from Google's official CDN
     eng_so_path = os.path.join(dest, "libflutter_engine.so")
     if not os.path.isfile(eng_so_path):
         zip_path = os.path.join(dest, "linux-x64-embedder.zip")
@@ -222,40 +348,15 @@ def ensure_linux_gpu_embedder(
             if os.path.exists(zip_path):
                 os.remove(zip_path)
 
-    # 2. Download prebuilt `sinhala_gpu_embedder` binary from GitHub Release `skia-kernel`
     bin_path = os.path.join(dest, "sinhala_gpu_embedder")
     need_bin = True
     if os.path.isfile(bin_path) and os.path.getsize(bin_path) > 10240:
         if not want_bin_sha or _sha256_file(bin_path) == want_bin_sha:
             need_bin = False
     if need_bin:
-        tmp_bin = bin_path + ".tmp"
-        last_dl_err: Optional[Exception] = None
-        for att in range(4):
-            try:
-                req = urllib.request.Request(
-                    f"{gpu_bin_url}?t={bust}",
-                    headers={"User-Agent": "SinhalaStudio-CloudBurner/1.0"},
-                )
-                with urllib.request.urlopen(req, timeout=45) as resp, open(tmp_bin, "wb") as out:
-                    shutil.copyfileobj(resp, out)
-                last_dl_err = None
-                break
-            except Exception as err:
-                last_dl_err = err
-                if att < 3:
-                    time.sleep(1.5 * (att + 1))
-        if last_dl_err is not None:
-            if os.path.exists(tmp_bin):
-                os.remove(tmp_bin)
-            raise last_dl_err
-        if want_bin_sha and _sha256_file(tmp_bin) != want_bin_sha:
-            os.remove(tmp_bin)
-            raise RuntimeError("SHA-256 mismatch on downloaded sinhala_gpu_embedder")
-        os.chmod(tmp_bin, 0o755)
-        os.replace(tmp_bin, bin_path)
+        _download_file_verified(f"{gpu_bin_url}?t={bust}", bin_path, want_bin_sha, timeout=45)
+        os.chmod(bin_path, 0o755)
 
-    # 3. Ensure icudtl.dat is available alongside the embedder
     icu_path = os.path.join(dest, "icudtl.dat")
     if not os.path.isfile(icu_path):
         _, existing_icu = find_flutter_tester(worker_dir)
@@ -273,7 +374,8 @@ def ensure_linux_gpu_embedder(
 def probe_gpu_embedder(worker_dir: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
     """
     Runs a 0.15s `--probe-gpu` smoke test on `sinhala_gpu_embedder` and caches the result.
-    Confirms whether Flutter Skia can bind directly to the NVIDIA Tesla T4 GPU via EGL!
+    Confirms whether Flutter Skia can bind directly to the NVIDIA Tesla T4 GPU via EGL
+    and whether Release AOT (`libapp.so`) is active!
     """
     cache_key = os.path.abspath(worker_dir or os.path.dirname(os.path.abspath(__file__)))
     if not force and cache_key in _GPU_EMBEDDER_PROBE_CACHE:
@@ -282,6 +384,8 @@ def probe_gpu_embedder(worker_dir: Optional[str] = None, force: bool = False) ->
     result: Dict[str, Any] = {
         "available": False,
         "hwGpu": False,
+        "aotMode": False,
+        "aotElfPath": "",
         "vendor": "",
         "renderer": "",
         "version": "",
@@ -324,11 +428,20 @@ def probe_gpu_embedder(worker_dir: Optional[str] = None, force: bool = False) ->
                 result["version"] = line.split("GL_VERSION=", 1)[1].strip()
             elif "HW_GPU=" in line:
                 result["hwGpu"] = line.split("HW_GPU=", 1)[1].strip() == "1"
+            elif "AOT_MODE=" in line:
+                result["aotMode"] = line.split("AOT_MODE=", 1)[1].strip() == "1"
         result["binPath"] = bin_p
         result["icuPath"] = icu_p
-        result["available"] = proc.returncode in (0, 42)
+        aot_cand = os.environ.get("SINHALA_AOT_ELF_PATH", "").strip() or os.path.join(embed_dir, "libapp.so")
+        if os.path.isfile(aot_cand):
+            result["aotElfPath"] = aot_cand
+        # If running Release AOT engine, `libapp.so` MUST exist to launch!
+        aot_ok = (not result["aotMode"]) or bool(result["aotElfPath"])
+        result["available"] = (proc.returncode in (0, 42)) and aot_ok
         if proc.returncode not in (0, 42):
             result["error"] = out_txt.strip()[-250:]
+        elif not aot_ok:
+            result["error"] = "Release AOT engine active but libapp.so not found."
     except Exception as exc:
         result["error"] = str(exc)
 
@@ -601,10 +714,14 @@ def ensure_cloud_renderer_dill(worker_dir: Optional[str] = None) -> Optional[str
 
 
 def is_flutter_native_renderer_available(worker_dir: Optional[str] = None) -> bool:
+    gpu_bin, gpu_icu = find_gpu_embedder(worker_dir)
+    if gpu_bin and gpu_icu:
+        embed_dir = os.path.dirname(os.path.abspath(gpu_bin))
+        if os.path.isfile(os.path.join(embed_dir, "libapp.so")):
+            return True
     dill_p = ensure_cloud_renderer_dill(worker_dir)
     if not dill_p:
         return False
-    gpu_bin, gpu_icu = find_gpu_embedder(worker_dir)
     if gpu_bin and gpu_icu:
         return True
     bin_p, icu_p = find_flutter_tester(worker_dir)
@@ -682,6 +799,12 @@ def stream_flutter_native_frames(
         tester_bin = str(gpu_probe["binPath"])
         icudtl_path = str(gpu_probe["icuPath"])
         gpu_renderer_label = str(gpu_probe.get("renderer") or "GPU EGL")
+        use_aot = bool(
+            gpu_probe.get("aotMode")
+            and gpu_probe.get("aotElfPath")
+            and os.path.isfile(str(gpu_probe.get("aotElfPath")))
+        )
+        aot_elf_path = str(gpu_probe.get("aotElfPath") or "") if use_aot else ""
     else:
         tester_bin, icudtl_path = find_flutter_tester(worker_dir)
         if not tester_bin or not icudtl_path:
@@ -690,9 +813,11 @@ def stream_flutter_native_frames(
             else:
                 raise RuntimeError("flutter_tester binary or icudtl.dat not found.")
         gpu_renderer_label = ""
+        use_aot = False
+        aot_elf_path = ""
 
-    dill_path = ensure_cloud_renderer_dill(worker_dir)
-    if not dill_path:
+    dill_path = "" if use_aot else (ensure_cloud_renderer_dill(worker_dir) or "")
+    if (not use_aot) and (not dill_path):
         raise RuntimeError("cloud_renderer.dill(.xz/.gz) not found.")
 
     fps = int(
@@ -748,7 +873,10 @@ def stream_flutter_native_frames(
     shm_path = ""
     shm_fd = -1
     shm_mm: Optional[mmap.mmap] = None
+    shm_views: List[memoryview] = []
     shm_slot_bytes = 0
+    slots_per_worker = 1
+    total_shm_slots = workers
     direct_pixel_ratio = 1.0
     if use_direct_capture:
         scene_m = manifest.get("sceneSpec") or {}
@@ -759,6 +887,11 @@ def stream_flutter_native_frames(
             if active_direct_mode == "nv12"
             else (fallback_out_w * fallback_out_h * 4)
         )
+        try:
+            slots_per_worker = max(1, min(8, int(os.environ.get("SINHALA_SHM_SLOTS_PER_WORKER", "4"))))
+        except Exception:
+            slots_per_worker = 4
+        total_shm_slots = workers * slots_per_worker
         shm_dir = (
             "/dev/shm"
             if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK))
@@ -767,10 +900,16 @@ def stream_flutter_native_frames(
         shm_path = os.path.join(
             shm_dir, f"ss_direct_{os.getpid()}_{int(time.time() * 1000)}.bin"
         )
-        shm_total = shm_slot_bytes * workers
+        shm_total = shm_slot_bytes * total_shm_slots
         shm_fd = os.open(shm_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
         os.ftruncate(shm_fd, shm_total)
         shm_mm = mmap.mmap(shm_fd, shm_total, access=mmap.ACCESS_READ)
+        shm_mv = memoryview(shm_mm)
+        shm_views = [
+            shm_mv[i * shm_slot_bytes : (i + 1) * shm_slot_bytes]
+            for i in range(total_shm_slots)
+        ]
+        shm_mv.release()
 
     state: Dict[str, Any] = {
         "frames_received": 0,
@@ -799,7 +938,7 @@ def stream_flutter_native_frames(
             if item is None:
                 write_q.task_done()
                 break
-            fidx, fw, fh, data = item
+            fidx, fw, fh, data, ack_cb = item
             try:
                 on_frame(fidx, fw, fh, data)
             except Exception as exc:
@@ -809,6 +948,11 @@ def stream_flutter_native_frames(
                     done_event.set()
                     cond.notify_all()
             finally:
+                if ack_cb is not None:
+                    try:
+                        ack_cb()
+                    except Exception:
+                        pass
                 write_q.task_done()
 
     writer_thread = threading.Thread(target=_writer_loop, daemon=True)
@@ -848,14 +992,18 @@ def stream_flutter_native_frames(
                 state["pending_frames"].pop(nxt)
                 state["next_to_write"] = nxt + 1
                 state["frames_written"] += 1
-                fw, fh, data = entry
+                if len(entry) == 4:
+                    fw, fh, data, ack_cb = entry
+                else:
+                    fw, fh, data = entry
+                    ack_cb = None
                 tot = state["total_frames"]
                 cond.notify_all()
                 cond.release()
                 try:
                     while state["error"] is None:
                         try:
-                            write_q.put((nxt, fw, fh, data), timeout=0.5)
+                            write_q.put((nxt, fw, fh, data, ack_cb), timeout=0.5)
                             break
                         except queue.Full:
                             if done_event.is_set() and state["error"] is not None:
@@ -866,9 +1014,11 @@ def stream_flutter_native_frames(
                         fps_now = (nxt + 1) / max(0.2, time.time() - t_stream_start)
                         if use_direct_capture:
                             dm_tag = "NV12" if active_direct_mode == "nv12" else "RGBA"
-                            mode_tag = f"Direct GPU {dm_tag} ({gpu_renderer_label.split('/')[0].strip()})"
+                            aot_tag = " AOT" if use_aot else ""
+                            mode_tag = f"Direct GPU{aot_tag} {dm_tag} ({gpu_renderer_label.split('/')[0].strip()})"
                         elif use_gpu_embedder:
-                            mode_tag = f"GPU Skia ({gpu_renderer_label.split('/')[0].strip()})"
+                            aot_tag = " AOT" if use_aot else ""
+                            mode_tag = f"GPU{aot_tag} Skia ({gpu_renderer_label.split('/')[0].strip()})"
                         else:
                             mode_tag = "Flutter Skia Render"
                         on_progress(
@@ -974,11 +1124,14 @@ def stream_flutter_native_frames(
                     if shm_mm is None or len(payload) < 4:
                         raise ValueError("Received SHM frame when Direct Capture SHM is inactive")
                     slot_idx = struct.unpack(">I", payload[:4])[0]
-                    if slot_idx >= workers:
-                        raise ValueError(f"Invalid SHM slot {slot_idx} >= {workers}")
-                    off = slot_idx * shm_slot_bytes
-                    raw_frame = bytes(shm_mm[off : off + shm_slot_bytes])
-                    frame_tuple = (fw, fh, raw_frame)
+                    if slot_idx >= total_shm_slots:
+                        raise ValueError(f"Invalid SHM slot {slot_idx} >= {total_shm_slots}")
+                    # ZERO-COPY `/dev/shm` ring buffer: pass live `memoryview` straight into
+                    # FFmpeg's pipe in `_writer_loop` and release `_ACK_OK` right after `write()`!
+                    raw_view = shm_views[slot_idx]
+                    def _deferred_ack(c: socket.socket = conn) -> None:
+                        c.sendall(_ACK_OK)
+                    frame_entry = (fw, fh, raw_view, _deferred_ack)
                     with cond:
                         if not _wait_buffer_slot_locked(fidx):
                             try:
@@ -988,17 +1141,15 @@ def stream_flutter_native_frames(
                             break
                         state["frame_w"] = fw
                         state["frame_h"] = fh
-                        state["last_by_worker"][wid] = frame_tuple
                         state["frames_received"] += 1
-                        state["pending_frames"][fidx] = frame_tuple
+                        state["pending_frames"][fidx] = frame_entry
                         _flush_ordered_locked()
-                    conn.sendall(_ACK_OK)
 
                 elif mtype == _MSG_SHM_FRAME_KEYED:
                     if shm_mm is None or len(payload) < 6:
                         raise ValueError("Truncated keyed SHM frame payload")
                     slot_idx, klen = struct.unpack(">IH", payload[:6])
-                    if slot_idx >= workers or len(payload) < 6 + klen:
+                    if slot_idx >= total_shm_slots or len(payload) < 6 + klen:
                         raise ValueError(f"Invalid keyed SHM slot/key ({slot_idx}, {klen})")
                     key_str = bytes(payload[6 : 6 + klen]).decode("utf-8", errors="replace")
                     off = slot_idx * shm_slot_bytes
@@ -1151,11 +1302,12 @@ def stream_flutter_native_frames(
     if use_gpu_embedder:
         gpu_assets_dir = os.path.join(work_tmp, "flutter_assets")
         os.makedirs(gpu_assets_dir, exist_ok=True)
-        kb_path = os.path.join(gpu_assets_dir, "kernel_blob.bin")
-        try:
-            os.symlink(os.path.abspath(dill_path), kb_path)
-        except Exception:
-            shutil.copy2(dill_path, kb_path)
+        if not use_aot:
+            kb_path = os.path.join(gpu_assets_dir, "kernel_blob.bin")
+            try:
+                os.symlink(os.path.abspath(dill_path), kb_path)
+            except Exception:
+                shutil.copy2(dill_path, kb_path)
 
     procs: List[subprocess.Popen] = []
     stderr_lines: List[str] = []
@@ -1179,6 +1331,7 @@ def stream_flutter_native_frames(
             env["SINHALA_DIRECT_HAS_BG_SLIDES"] = "1" if direct_bg_slides_path else "0"
             env["SINHALA_DIRECT_DYNAMIC_BG"] = "1" if direct_dynamic_bg else "0"
             env["SINHALA_DIRECT_SLIDE_COUNT"] = str(max(1, int(direct_slide_count)))
+            env["SINHALA_SHM_SLOTS_PER_WORKER"] = str(slots_per_worker)
         if fallback_font_path:
             env["SINHALA_FALLBACK_FONT"] = fallback_font_path
         if sys.platform.startswith("linux"):
@@ -1196,7 +1349,7 @@ def stream_flutter_native_frames(
                     f"--pixel-ratio={direct_pixel_ratio:.8f}",
                     f"--direct-mode={active_direct_mode}",
                     f"--shm-path={shm_path}",
-                    f"--shm-slots={workers}",
+                    f"--shm-slots={total_shm_slots}",
                     f"--total-frames={expected_total}",
                 ]
                 if direct_fx_frames_path:
@@ -1211,6 +1364,8 @@ def stream_flutter_native_frames(
                     "--width=32",
                     "--height=32",
                 ]
+            if use_aot and aot_elf_path:
+                cmd.append(f"--aot-elf={aot_elf_path}")
             if allow_sw_embed:
                 cmd.append("--allow-sw-gpu")
         else:
@@ -1296,6 +1451,7 @@ def stream_flutter_native_frames(
                 "backend": "nvidia_t4_egl_skia" if use_gpu_embedder else "native_skia_cpp",
                 "gpuRenderer": gpu_renderer_label,
                 "directMode": active_direct_mode,
+                "aotMode": use_aot,
             }
     finally:
         done_event.set()
@@ -1329,6 +1485,16 @@ def stream_flutter_native_frames(
                     p.kill()
                 except Exception:
                     pass
+        # Release all zero-copy memoryviews before closing mmap (avoids BufferError!)
+        with cond:
+            state["pending_frames"].clear()
+            state["last_by_worker"].clear()
+        for v in shm_views:
+            try:
+                v.release()
+            except Exception:
+                pass
+        shm_views.clear()
         if shm_mm is not None:
             try:
                 shm_mm.close()

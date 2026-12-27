@@ -4703,6 +4703,7 @@ def burn_manifest(
                 avg_fps = round(fw_stats.get("framesWritten", 0) / max(0.1, elapsed_sec), 1)
                 fw_stats["avgFps"] = avg_fps
                 dm_val = str(fw_stats.get("directMode") or "")
+                aot_suffix = " · Release AOT" if fw_stats.get("aotMode") else ""
                 dm_suffix = (
                     " + Direct GPU NV12"
                     if dm_val == "nv12"
@@ -4711,7 +4712,7 @@ def burn_manifest(
                 print(
                     f"  ⚡ Cloud Render Stats: {fw_stats.get('frameWidth', width)}x{fw_stats.get('frameHeight', height)} "
                     f"({quality_mode.upper()}) · {fw_stats.get('backend', engine_tag)}"
-                    f"{' (' + fw_stats.get('gpuRenderer', '') + ')' if fw_stats.get('gpuRenderer') else ''}{dm_suffix} · "
+                    f"{' (' + fw_stats.get('gpuRenderer', '') + ')' if fw_stats.get('gpuRenderer') else ''}{aot_suffix}{dm_suffix} · "
                     f"{encoder}{' + CUDA overlay' if fw_stats.get('cudaOverlay') else ''} · "
                     f"Skia unique={fw_stats.get('framesRendered', 0)}, "
                     f"cached={fw_stats.get('framesRepeated', 0)}, "

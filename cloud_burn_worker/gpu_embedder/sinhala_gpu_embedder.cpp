@@ -445,10 +445,9 @@ uint32_t OnFboWithFrameInfo(void* user_data, const FlutterFrameInfo* info) {
 bool OnPresentWithInfo(void* user_data, const FlutterPresentInfo* /*info*/) {
   auto* st = static_cast<EmbedderState*>(user_data);
   if (st && st->direct_cap != nullptr) {
-    // Ensure Flutter Raster Thread GPU commands on `st->color_tex` are 100% committed
-    // for shared `cap_ctx`, then read the exact 24-bit Frame-ID token stamped by Dart
-    // into the hidden 4-pixel bottom tag strip (OpenGL rows 0..3, outside video crop!).
-    glFinish();
+    // Reading the 1x1 Frame-ID token pixel directly from `st->fbo` forces the GPU
+    // to finish rendering `st->color_tex` without a redundant preceding `glFinish()`,
+    // then `glFlush()` ensures immediate visibility to Platform Thread's shared `cap_ctx`.
     uint32_t tok = 0;
     if (st->fbo != 0 && st->fbo_w >= 2 && st->fbo_h >= 4) {
       GLint prev_fbo = 0;
@@ -461,9 +460,12 @@ bool OnPresentWithInfo(void* user_data, const FlutterPresentInfo* /*info*/) {
       glReadPixels(static_cast<GLint>(st->fbo_w / 2), 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
       glPixelStorei(GL_PACK_ALIGNMENT, prev_pack);
       glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+      glFlush();
       tok = (static_cast<uint32_t>(px[0]) << 16) |
             (static_cast<uint32_t>(px[1]) << 8) |
             static_cast<uint32_t>(px[2]);
+    } else {
+      glFinish();
     }
     {
       std::lock_guard<std::mutex> lk(st->present_mu);
@@ -1169,9 +1171,11 @@ static const char* kStraightRgbaFlipFs = R"GLSL(
     }
   )GLSL";
 
-// Exact ITU-R BT.709 limited-range (16..235 / 16..240) packed 4-byte-per-RGBA8 NV12 shaders!
-// `uVRange = (v_min, v_span)` crops out the hidden 4-row Frame-ID tag strip when reading `st.color_tex` directly.
-static const char* kNv12YFs = R"GLSL(
+// Single-pass combined ITU-R BT.709 limited-range (16..235 / 16..240) packed NV12 shader!
+// Writes Y plane (rows 0..H-1) and interleaved UV plane (rows H..3*H/2-1) into ONE single
+// `(W/4) x (3*H/2)` RGBA8 FBO so the entire 3.1 MB NV12 frame downloads in ONE `glReadPixels` DMA!
+// `uVRange = (v_min, v_span)` crops out the hidden 4-row Frame-ID tag strip when reading `st.color_tex`.
+static const char* kNv12PackedFs = R"GLSL(
     precision highp float;
     uniform sampler2D sTex;
     uniform vec2 uSize;
@@ -1179,24 +1183,6 @@ static const char* kNv12YFs = R"GLSL(
     float rgbToY709(vec3 rgb) {
       return clamp(16.0 / 255.0 + dot(rgb, vec3(0.18258588, 0.61423059, 0.06200706)), 16.0 / 255.0, 235.0 / 255.0);
     }
-    void main() {
-      float qx = floor(gl_FragCoord.x);
-      float py = floor(gl_FragCoord.y);
-      float v = uVRange.x + (1.0 - (py + 0.5) / uSize.y) * uVRange.y;
-      float bx = qx * 4.0;
-      float y0 = rgbToY709(texture2D(sTex, vec2((bx + 0.5) / uSize.x, v)).rgb);
-      float y1 = rgbToY709(texture2D(sTex, vec2((bx + 1.5) / uSize.x, v)).rgb);
-      float y2 = rgbToY709(texture2D(sTex, vec2((bx + 2.5) / uSize.x, v)).rgb);
-      float y3 = rgbToY709(texture2D(sTex, vec2((bx + 3.5) / uSize.x, v)).rgb);
-      gl_FragColor = vec4(y0, y1, y2, y3);
-    }
-  )GLSL";
-
-static const char* kNv12UvFs = R"GLSL(
-    precision highp float;
-    uniform sampler2D sTex;
-    uniform vec2 uSize;
-    uniform vec2 uVRange;
     vec2 rgbToUv709(vec3 rgb) {
       float u = 128.0 / 255.0 + dot(rgb, vec3(-0.10064373, -0.33857195, 0.43921569));
       float v = 128.0 / 255.0 + dot(rgb, vec3(0.43921569, -0.39894216, -0.04027353));
@@ -1205,11 +1191,21 @@ static const char* kNv12UvFs = R"GLSL(
     void main() {
       float qx = floor(gl_FragCoord.x);
       float py = floor(gl_FragCoord.y);
-      float v = uVRange.x + (1.0 - (py * 2.0 + 1.0) / uSize.y) * uVRange.y;
       float bx = qx * 4.0;
-      vec2 uv0 = rgbToUv709(texture2D(sTex, vec2((bx + 1.0) / uSize.x, v)).rgb);
-      vec2 uv1 = rgbToUv709(texture2D(sTex, vec2((bx + 3.0) / uSize.x, v)).rgb);
-      gl_FragColor = vec4(uv0.x, uv0.y, uv1.x, uv1.y);
+      if (py < uSize.y) {
+        float v = uVRange.x + (1.0 - (py + 0.5) / uSize.y) * uVRange.y;
+        float y0 = rgbToY709(texture2D(sTex, vec2((bx + 0.5) / uSize.x, v)).rgb);
+        float y1 = rgbToY709(texture2D(sTex, vec2((bx + 1.5) / uSize.x, v)).rgb);
+        float y2 = rgbToY709(texture2D(sTex, vec2((bx + 2.5) / uSize.x, v)).rgb);
+        float y3 = rgbToY709(texture2D(sTex, vec2((bx + 3.5) / uSize.x, v)).rgb);
+        gl_FragColor = vec4(y0, y1, y2, y3);
+      } else {
+        float uvy = py - uSize.y;
+        float v = uVRange.x + (1.0 - (uvy * 2.0 + 1.0) / uSize.y) * uVRange.y;
+        vec2 uv0 = rgbToUv709(texture2D(sTex, vec2((bx + 1.0) / uSize.x, v)).rgb);
+        vec2 uv1 = rgbToUv709(texture2D(sTex, vec2((bx + 3.0) / uSize.x, v)).rgb);
+        gl_FragColor = vec4(uv0.x, uv0.y, uv1.x, uv1.y);
+      }
     }
   )GLSL";
 
@@ -1618,8 +1614,7 @@ struct DirectCaptureState {
   GLuint blur_prog = 0;
   GLuint comp_prog = 0;
   GLuint overlay_prog = 0;
-  GLuint nv12_y_prog = 0;
-  GLuint nv12_uv_prog = 0;
+  GLuint nv12_prog = 0;
   GLuint straight_flip_prog = 0;
 
   GLuint bg_tex = 0;
@@ -1627,8 +1622,7 @@ struct DirectCaptureState {
   GLuint post_fbo = 0, post_tex = 0;
   GLuint blur_fbo_a = 0, blur_tex_a = 0;
   GLuint blur_fbo_b = 0, blur_tex_b = 0;
-  GLuint y_fbo = 0, y_tex = 0;
-  GLuint uv_fbo = 0, uv_tex = 0;
+  GLuint nv12_fbo = 0, nv12_tex = 0;
   GLuint out_rgba_fbo = 0, out_rgba_tex = 0;
 
   // Cached locations
@@ -1642,8 +1636,7 @@ struct DirectCaptureState {
   GLint b_aPos = -1, b_aTex = -1, b_uTex = -1, b_uStep = -1, b_uThresh = -1;
   GLint c_aPos = -1, c_aTex = -1, c_uScene = -1, c_uBlur = -1, c_uMode = -1, c_uInt = -1, c_uTime = -1;
   GLint o_aPos = -1, o_aTex = -1, o_uTex = -1;
-  GLint ny_aPos = -1, ny_aTex = -1, ny_uTex = -1, ny_uSize = -1, ny_uVRange = -1;
-  GLint nu_aPos = -1, nu_aTex = -1, nu_uTex = -1, nu_uSize = -1, nu_uVRange = -1;
+  GLint nv_aPos = -1, nv_aTex = -1, nv_uTex = -1, nv_uSize = -1, nv_uVRange = -1;
   GLint sf_aPos = -1, sf_aTex = -1, sf_uTex = -1;
 
   bool gl_initialized = false;
@@ -1741,21 +1734,14 @@ static bool InitDirectCapture(
   }
 
   if (mode == DirectCaptureMode::kNv12) {
-    dc.nv12_y_prog = LinkGlProgram(kSimpleVs, kNv12YFs);
-    dc.nv12_uv_prog = LinkGlProgram(kSimpleVs, kNv12UvFs);
-    if (!dc.nv12_y_prog || !dc.nv12_uv_prog) return false;
-    dc.ny_aPos = glGetAttribLocation(dc.nv12_y_prog, "aPosition");
-    dc.ny_aTex = glGetAttribLocation(dc.nv12_y_prog, "aTexCoord");
-    dc.ny_uTex = glGetUniformLocation(dc.nv12_y_prog, "sTex");
-    dc.ny_uSize = glGetUniformLocation(dc.nv12_y_prog, "uSize");
-    dc.ny_uVRange = glGetUniformLocation(dc.nv12_y_prog, "uVRange");
-    dc.nu_aPos = glGetAttribLocation(dc.nv12_uv_prog, "aPosition");
-    dc.nu_aTex = glGetAttribLocation(dc.nv12_uv_prog, "aTexCoord");
-    dc.nu_uTex = glGetUniformLocation(dc.nv12_uv_prog, "sTex");
-    dc.nu_uSize = glGetUniformLocation(dc.nv12_uv_prog, "uSize");
-    dc.nu_uVRange = glGetUniformLocation(dc.nv12_uv_prog, "uVRange");
-    if (!CreateFboTarget(out_w / 4, out_h, dc.y_fbo, dc.y_tex) ||
-        !CreateFboTarget(out_w / 4, out_h / 2, dc.uv_fbo, dc.uv_tex)) {
+    dc.nv12_prog = LinkGlProgram(kSimpleVs, kNv12PackedFs);
+    if (!dc.nv12_prog) return false;
+    dc.nv_aPos = glGetAttribLocation(dc.nv12_prog, "aPosition");
+    dc.nv_aTex = glGetAttribLocation(dc.nv12_prog, "aTexCoord");
+    dc.nv_uTex = glGetUniformLocation(dc.nv12_prog, "sTex");
+    dc.nv_uSize = glGetUniformLocation(dc.nv12_prog, "uSize");
+    dc.nv_uVRange = glGetUniformLocation(dc.nv12_prog, "uVRange");
+    if (!CreateFboTarget(out_w / 4, (out_h * 3) / 2, dc.nv12_fbo, dc.nv12_tex)) {
       return false;
     }
 
@@ -2063,51 +2049,31 @@ static bool CaptureDirectFrameToShm(
     }
   }
 
-  // Pass 3: On-GPU ITU-R BT.709 RGBA -> NV12 (2.67x smaller than RGBA, 0 CPU swscale!)
-  const int y_w = dc->out_w / 4;
-  const int uv_h = dc->out_h / 2;
-  const size_t y_bytes = static_cast<size_t>(dc->out_w) * static_cast<size_t>(dc->out_h);
+  // Pass 3: Single-pass combined ITU-R BT.709 RGBA -> NV12 (1 draw call + 1 single PCIe DMA readback!)
+  const int nv_w = dc->out_w / 4;
+  const int nv_h = (dc->out_h * 3) / 2;
   const float nv_v_min = final_is_flutter_fbo ? tag_v_min : 0.0f;
   const float nv_v_span = final_is_flutter_fbo ? tag_v_span : 1.0f;
 
   glDisable(GL_BLEND);
-  glBindFramebuffer(GL_FRAMEBUFFER, dc->y_fbo);
-  glViewport(0, 0, y_w, dc->out_h);
-  glUseProgram(dc->nv12_y_prog);
+  glBindFramebuffer(GL_FRAMEBUFFER, dc->nv12_fbo);
+  glViewport(0, 0, nv_w, nv_h);
+  glUseProgram(dc->nv12_prog);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, final_tex);
-  glUniform1i(dc->ny_uTex, 0);
-  glUniform2f(dc->ny_uSize, static_cast<float>(dc->out_w), static_cast<float>(dc->out_h));
-  glUniform2f(dc->ny_uVRange, nv_v_min, nv_v_span);
-  glEnableVertexAttribArray(dc->ny_aPos);
-  glVertexAttribPointer(dc->ny_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
-  if (dc->ny_aTex >= 0) {
-    glEnableVertexAttribArray(dc->ny_aTex);
-    glVertexAttribPointer(dc->ny_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
+  glUniform1i(dc->nv_uTex, 0);
+  glUniform2f(dc->nv_uSize, static_cast<float>(dc->out_w), static_cast<float>(dc->out_h));
+  glUniform2f(dc->nv_uVRange, nv_v_min, nv_v_span);
+  glEnableVertexAttribArray(dc->nv_aPos);
+  glVertexAttribPointer(dc->nv_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
+  if (dc->nv_aTex >= 0) {
+    glEnableVertexAttribArray(dc->nv_aTex);
+    glVertexAttribPointer(dc->nv_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
   }
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-  glDisableVertexAttribArray(dc->ny_aPos);
-  if (dc->ny_aTex >= 0) glDisableVertexAttribArray(dc->ny_aTex);
-  glReadPixels(0, 0, y_w, dc->out_h, GL_RGBA, GL_UNSIGNED_BYTE, dst_ptr);
-
-  glBindFramebuffer(GL_FRAMEBUFFER, dc->uv_fbo);
-  glViewport(0, 0, y_w, uv_h);
-  glUseProgram(dc->nv12_uv_prog);
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, final_tex);
-  glUniform1i(dc->nu_uTex, 0);
-  glUniform2f(dc->nu_uSize, static_cast<float>(dc->out_w), static_cast<float>(dc->out_h));
-  glUniform2f(dc->nu_uVRange, nv_v_min, nv_v_span);
-  glEnableVertexAttribArray(dc->nu_aPos);
-  glVertexAttribPointer(dc->nu_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
-  if (dc->nu_aTex >= 0) {
-    glEnableVertexAttribArray(dc->nu_aTex);
-    glVertexAttribPointer(dc->nu_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
-  }
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-  glDisableVertexAttribArray(dc->nu_aPos);
-  if (dc->nu_aTex >= 0) glDisableVertexAttribArray(dc->nu_aTex);
-  glReadPixels(0, 0, y_w, uv_h, GL_RGBA, GL_UNSIGNED_BYTE, dst_ptr + y_bytes);
+  glDisableVertexAttribArray(dc->nv_aPos);
+  if (dc->nv_aTex >= 0) glDisableVertexAttribArray(dc->nv_aTex);
+  glReadPixels(0, 0, nv_w, nv_h, GL_RGBA, GL_UNSIGNED_BYTE, dst_ptr);
 
   dc->frames_captured++;
   return true;
@@ -2119,17 +2085,17 @@ static void DestroyDirectCapture(EmbedderState& st, DirectCaptureState& dc) {
     if (eglMakeCurrent(st.display, st.cap_surface, st.cap_surface, st.cap_ctx)) {
       glBindFramebuffer(GL_FRAMEBUFFER, 0);
       GLuint fbos[] = {dc.scene_fbo, dc.post_fbo, dc.blur_fbo_a, dc.blur_fbo_b,
-                       dc.y_fbo, dc.uv_fbo, dc.out_rgba_fbo};
+                       dc.nv12_fbo, dc.out_rgba_fbo};
       for (GLuint f : fbos) {
         if (f) glDeleteFramebuffers(1, &f);
       }
       GLuint texs[] = {dc.bg_tex, dc.scene_tex, dc.post_tex, dc.blur_tex_a, dc.blur_tex_b,
-                       dc.y_tex, dc.uv_tex, dc.out_rgba_tex};
+                       dc.nv12_tex, dc.out_rgba_tex};
       for (GLuint t : texs) {
         if (t) glDeleteTextures(1, &t);
       }
       GLuint progs[] = {dc.prim_prog, dc.blur_prog, dc.comp_prog, dc.overlay_prog,
-                        dc.nv12_y_prog, dc.nv12_uv_prog, dc.straight_flip_prog};
+                        dc.nv12_prog, dc.straight_flip_prog};
       for (GLuint p : progs) {
         if (p) glDeleteProgram(p);
       }
@@ -2156,6 +2122,7 @@ int main(int argc, char** argv) {
 
   std::string assets_dir;
   std::string icu_path;
+  std::string aot_elf_path;
   bool probe_gpu = false;
   bool allow_sw = false;
   bool gpu_shader_pipe = false;
@@ -2189,6 +2156,8 @@ int main(int argc, char** argv) {
       pixel_ratio = std::max(0.25, std::stod(a.substr(14)));
     } else if (a.rfind("--assets-dir=", 0) == 0) {
       assets_dir = a.substr(13);
+    } else if (a.rfind("--aot-elf=", 0) == 0) {
+      aot_elf_path = a.substr(10);
     } else if (a.rfind("--icu-data=", 0) == 0) {
       icu_path = a.substr(11);
     } else if (a.rfind("--width=", 0) == 0) {
@@ -2216,10 +2185,12 @@ int main(int argc, char** argv) {
     return 41;
   }
 
+  const bool is_aot_engine = FlutterEngineRunsAOTCompiledDartCode();
   std::fprintf(stderr, "[SinhalaGpuEmbedder] GL_VENDOR=%s\n", st.gl_vendor.c_str());
   std::fprintf(stderr, "[SinhalaGpuEmbedder] GL_RENDERER=%s\n", st.gl_renderer.c_str());
   std::fprintf(stderr, "[SinhalaGpuEmbedder] GL_VERSION=%s\n", st.gl_version.c_str());
   std::fprintf(stderr, "[SinhalaGpuEmbedder] HW_GPU=%d\n", st.is_hw_gpu ? 1 : 0);
+  std::fprintf(stderr, "[SinhalaGpuEmbedder] AOT_MODE=%d\n", is_aot_engine ? 1 : 0);
   std::fflush(stderr);
 
   if (probe_gpu) {
@@ -2298,9 +2269,13 @@ int main(int argc, char** argv) {
   custom_runners.struct_size = sizeof(FlutterCustomTaskRunners);
   custom_runners.platform_task_runner = &platform_tr;
 
-  // Engine switches: disable Dart debug assertions, VM service, and Impeller
-  // (eliminates millions of per-frame Flutter widget debug asserts on 2-vCPU Colab!).
-  const char* engine_argv[] = {
+  // Engine switches: use minimal flags in Release AOT mode (zero debug/VM-service overhead),
+  // and disable Dart debug asserts & VM service when running on Debug JIT engine fallback.
+  const char* aot_engine_argv[] = {
+      argv[0],
+      "--enable-impeller=false",
+  };
+  const char* jit_engine_argv[] = {
       argv[0],
       "--disable-dart-asserts",
       "--disable-vm-service",
@@ -2308,12 +2283,36 @@ int main(int argc, char** argv) {
       "--enable-impeller=false",
   };
 
+  FlutterEngineAOTData aot_data = nullptr;
   FlutterProjectArgs proj_args = {};
   proj_args.struct_size = sizeof(FlutterProjectArgs);
   proj_args.assets_path = assets_dir.c_str();
   proj_args.icu_data_path = icu_path.c_str();
-  proj_args.command_line_argc = static_cast<int>(sizeof(engine_argv) / sizeof(engine_argv[0]));
-  proj_args.command_line_argv = engine_argv;
+  if (is_aot_engine) {
+    if (aot_elf_path.empty()) {
+      std::fprintf(stderr, "[SinhalaGpuEmbedder] ERROR: Release AOT engine requires --aot-elf=<libapp.so>\n");
+      DestroyDirectCapture(st, direct_cap_state);
+      DestroyEgl(st);
+      return 12;
+    }
+    FlutterEngineAOTDataSource aot_src = {};
+    aot_src.type = kFlutterEngineAOTDataSourceTypeElfPath;
+    aot_src.elf_path = aot_elf_path.c_str();
+    FlutterEngineResult aot_res = FlutterEngineCreateAOTData(&aot_src, &aot_data);
+    if (aot_res != kSuccess || !aot_data) {
+      std::fprintf(stderr, "[SinhalaGpuEmbedder] FlutterEngineCreateAOTData failed: %d (%s)\n",
+                   static_cast<int>(aot_res), aot_elf_path.c_str());
+      DestroyDirectCapture(st, direct_cap_state);
+      DestroyEgl(st);
+      return 13;
+    }
+    proj_args.aot_data = aot_data;
+    proj_args.command_line_argc = static_cast<int>(sizeof(aot_engine_argv) / sizeof(aot_engine_argv[0]));
+    proj_args.command_line_argv = aot_engine_argv;
+  } else {
+    proj_args.command_line_argc = static_cast<int>(sizeof(jit_engine_argv) / sizeof(jit_engine_argv[0]));
+    proj_args.command_line_argv = jit_engine_argv;
+  }
   proj_args.platform_message_callback = OnPlatformMessage;
   proj_args.vsync_callback = OnVsyncCallback;
   proj_args.custom_task_runners = &custom_runners;
@@ -2326,6 +2325,8 @@ int main(int argc, char** argv) {
       FLUTTER_ENGINE_VERSION, &renderer_cfg, &proj_args, &st, &engine);
   if (res != kSuccess || !engine) {
     std::fprintf(stderr, "[SinhalaGpuEmbedder] FlutterEngineInitialize failed: %d\n", static_cast<int>(res));
+    if (aot_data) FlutterEngineCollectAOTData(aot_data);
+    DestroyDirectCapture(st, direct_cap_state);
     DestroyEgl(st);
     return 10;
   }
@@ -2335,6 +2336,8 @@ int main(int argc, char** argv) {
   if (res != kSuccess) {
     std::fprintf(stderr, "[SinhalaGpuEmbedder] FlutterEngineRunInitialized failed: %d\n", static_cast<int>(res));
     FlutterEngineShutdown(engine);
+    if (aot_data) FlutterEngineCollectAOTData(aot_data);
+    DestroyDirectCapture(st, direct_cap_state);
     DestroyEgl(st);
     return 11;
   }
@@ -2421,6 +2424,7 @@ int main(int argc, char** argv) {
 
   FlutterEngineDeinitialize(engine);
   FlutterEngineShutdown(engine);
+  if (aot_data) FlutterEngineCollectAOTData(aot_data);
   DestroyDirectCapture(st, direct_cap_state);
   DestroyEgl(st);
   return 0;
