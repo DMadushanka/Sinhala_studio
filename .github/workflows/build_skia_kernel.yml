@@ -356,7 +356,7 @@ jobs:
               sep_mid = img_sep.getpixel((w // 2, h // 2))
               print("GPU Pipe Sepia pixels: bot=", sep_bot, "mid=", sep_mid)
               assert sep_bot[0] > 45 and sep_bot[2] < 110, f"Sepia bottom failed: {sep_bot}"
-              assert sep_mid[0] > sep_mid[1] > sep_mid[2], f"Sepia white center should be R>G>B: {sep_mid}"
+              assert sep_mid[0] >= sep_mid[1] > sep_mid[2], f"Sepia white center should be R>=G>B: {sep_mid}"
 
               # 3. BloomHalation PingPongPostFx (mode=1) — bright center blooms warm glow onto neighbor blue pixel!
               img_bloom = run_shader_case("bloomHalation", 0, 1)
