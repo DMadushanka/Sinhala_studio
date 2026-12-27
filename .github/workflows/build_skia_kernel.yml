@@ -598,7 +598,93 @@ jobs:
               print(f"5D-4 Direct Straight-RGBA (heartEffect): straight_hits={straight_hits}, zero_alpha={zero_alpha}/{w*h}")
               assert straight_hits > 300, f"Expected >300 straight-alpha translucent heart pixels, got {straight_hits}"
               assert zero_alpha > (w * h * 0.50), f"Expected transparent BG (>50% zero alpha), got {zero_alpha}"
-              print("E2E OPTION 2 DIRECT GPU NV12 + STRAIGHT-RGBA SHM TESTS PASSED 100%!")
+
+              # Test 5: 3-Worker Turbo Live Continuous Image Zoom Monotonicity Test!
+              # Verifies Frame-ID token fence guarantees ZERO backward jumps, ZERO stale frames,
+              # ZERO stuck/gap frames across 3 parallel workers, and ZERO tag-strip bleed at bottom row!
+              ovl_png = os.path.join(tmp, "zoom_square.png")
+              Image.new("RGBA", (200, 200), (20, 245, 40, 255)).save(ovl_png)
+              dark_bg_png = os.path.join(tmp, "dark_bg.png")
+              Image.new("RGB", (w, h), (15, 15, 25)).save(dark_bg_png)
+              out5 = os.path.join(tmp, "turbo_zoom_3w.mp4")
+              prev_nw = os.environ.get("SINHALA_NATIVE_WORKERS")
+              os.environ["SINHALA_NATIVE_WORKERS"] = "3"
+              try:
+                  m5 = {
+                      "format": "mp4", "mode": "audio_visuals", "width": w, "height": h,
+                      "targetFps": 12, "qualityMode": "high", "durationMs": 1500,
+                      "imageAssetKeys": ["bg0"], "dimOpacity": 0.0,
+                      "sceneSpec": {
+                          "stageWidth": 300.0, "stageHeight": 450.0,
+                          "showEffectsLayer": False,
+                          "showCaptionsLayer": False,
+                          "overlayMediaItems": [
+                              {
+                                  "id": "m_zoom",
+                                  "name": "zoom_square.png",
+                                  "assetKey": "ovl0",
+                                  "mediaType": "image",
+                                  "x": 0.5,
+                                  "y": 0.5,
+                                  "scale": 0.20,
+                                  "rotationDeg": 0.0,
+                                  "opacity": 1.0,
+                                  "isVisible": True,
+                                  "isVisibleAlways": True,
+                              }
+                          ],
+                          "turboLive": {
+                              "v": 1,
+                              "scalarTracks": {
+                                  "media:m_zoom.scale": [
+                                      {"t": 0, "v": 0.20},
+                                      {"t": 1500, "v": 0.90},
+                                  ]
+                              },
+                              "cueTracks": {},
+                          },
+                      },
+                  }
+                  res5 = burner.burn_manifest(m5, {"bg0": dark_bg_png, "ovl0": ovl_png}, out5)
+              finally:
+                  if prev_nw is None:
+                      os.environ.pop("SINHALA_NATIVE_WORKERS", None)
+                  else:
+                      os.environ["SINHALA_NATIVE_WORKERS"] = prev_nw
+
+              print("5D-5 Turbo Zoom 3-worker stats:", res5["renderStats"])
+              assert res5["renderStats"].get("directMode") == "nv12", res5["renderStats"]
+              assert res5["renderStats"].get("workers") == 3, res5["renderStats"]
+              zoom_dir = os.path.join(tmp, "zoom_frames")
+              os.makedirs(zoom_dir, exist_ok=True)
+              subprocess.run([
+                  "ffmpeg", "-y", "-loglevel", "error", "-i", out5,
+                  os.path.join(zoom_dir, "f_%03d.png"),
+              ], check=True)
+              frame_files = sorted(os.listdir(zoom_dir))
+              assert len(frame_files) >= 16, f"Expected >=16 decoded frames, got {len(frame_files)}"
+              areas = []
+              for fn in frame_files:
+                  fim = Image.open(os.path.join(zoom_dir, fn)).convert("RGB")
+                  # Verify bottom row has ZERO tag-strip bleed (background is dark (15,15,25))
+                  bot_mid = fim.getpixel((w // 2, h - 1))
+                  assert bot_mid[0] < 45 and bot_mid[1] < 45 and bot_mid[2] < 55, (
+                      f"Tag strip bleed detected at bottom row of {fn}: {bot_mid}"
+                  )
+                  # Count bright green overlay pixels (G > 140 and G > R + 60)
+                  g_cnt = sum(
+                      1 for yy in range(0, h, 2) for xx in range(0, w, 2)
+                      if (lambda c: c[1] > 140 and c[1] > c[0] + 60)(fim.getpixel((xx, yy)))
+                  )
+                  areas.append(g_cnt)
+              print("5D-5 Turbo Zoom green areas per frame (3 workers):", areas)
+              # Strictly non-decreasing across every frame (0 backward jumps!) and substantial smooth growth!
+              for i in range(1, len(areas)):
+                  assert areas[i] > areas[i - 1], (
+                      f"Turbo Live zoom stutter/backward jump between frame {i-1} ({areas[i-1]}) and {i} ({areas[i]}): {areas}"
+                  )
+              assert areas[-1] > areas[0] * 8, f"Expected large smooth zoom growth, got {areas[0]} -> {areas[-1]}"
+              print("E2E OPTION 2 DIRECT GPU NV12 + STRAIGHT-RGBA + TURBO LIVE 3-WORKER ZOOM TESTS PASSED 100%!")
           except Exception as exc:
               import traceback
               tb_line = traceback.format_exc().strip().splitlines()[-1]

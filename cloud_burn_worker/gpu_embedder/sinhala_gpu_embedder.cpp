@@ -126,6 +126,9 @@ struct EmbedderState {
   std::mutex present_mu;
   std::condition_variable present_cv;
   uint64_t present_seq = 0;
+  uint32_t presented_token = 0;
+  bool raster_in_progress = false;
+  bool capture_in_progress = false;
 
   // Engine & platform task runner state
   FlutterEngine engine = nullptr;
@@ -392,6 +395,15 @@ bool OnMakeResourceCurrent(void* user_data) {
 
 uint32_t OnFboWithFrameInfo(void* user_data, const FlutterFrameInfo* info) {
   auto* st = static_cast<EmbedderState*>(user_data);
+  if (st->direct_cap != nullptr) {
+    // Wait if Platform Thread is currently reading `st->color_tex` so Raster Thread
+    // never clears or overwrites the FBO mid-capture (zero tearing / zero stale mix!).
+    std::unique_lock<std::mutex> lk(st->present_mu);
+    st->present_cv.wait(lk, [&] {
+      return !st->capture_in_progress || st->should_exit.load() || g_sig_stop.load();
+    });
+    st->raster_in_progress = true;
+  }
   const uint32_t w = std::max<uint32_t>(16u, info ? info->size.width : 32u);
   const uint32_t h = std::max<uint32_t>(16u, info ? info->size.height : 32u);
 
@@ -434,11 +446,30 @@ bool OnPresentWithInfo(void* user_data, const FlutterPresentInfo* /*info*/) {
   auto* st = static_cast<EmbedderState*>(user_data);
   if (st && st->direct_cap != nullptr) {
     // Ensure Flutter Raster Thread GPU commands on `st->color_tex` are 100% committed
-    // for shared `cap_ctx` before waking Platform Thread direct capture!
+    // for shared `cap_ctx`, then read the exact 24-bit Frame-ID token stamped by Dart
+    // into the hidden 4-pixel bottom tag strip (OpenGL rows 0..3, outside video crop!).
     glFinish();
+    uint32_t tok = 0;
+    if (st->fbo != 0 && st->fbo_w >= 2 && st->fbo_h >= 4) {
+      GLint prev_fbo = 0;
+      GLint prev_pack = 4;
+      glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+      glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack);
+      glBindFramebuffer(GL_FRAMEBUFFER, st->fbo);
+      uint8_t px[4] = {0, 0, 0, 0};
+      glPixelStorei(GL_PACK_ALIGNMENT, 1);
+      glReadPixels(static_cast<GLint>(st->fbo_w / 2), 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glPixelStorei(GL_PACK_ALIGNMENT, prev_pack);
+      glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+      tok = (static_cast<uint32_t>(px[0]) << 16) |
+            (static_cast<uint32_t>(px[1]) << 8) |
+            static_cast<uint32_t>(px[2]);
+    }
     {
       std::lock_guard<std::mutex> lk(st->present_mu);
       st->present_seq++;
+      st->presented_token = tok;
+      st->raster_in_progress = false;
     }
     st->present_cv.notify_all();
   } else {
@@ -519,30 +550,50 @@ void OnPlatformMessage(const FlutterPlatformMessage* msg, void* user_data) {
   if (msg->channel && std::strcmp(msg->channel, "sinhala_studio/capture_frame") == 0) {
     uint8_t status = 1;  // 0 = OK, 1 = ERROR
     if (msg->message && msg->message_size >= 12) {
-      uint32_t fidx = 0, slot_idx = 0, flags = 0;
-      uint64_t min_present_seq = 0;
+      uint32_t fidx = 0, slot_idx = 0, flags = 0, expected_token = 0;
       std::memcpy(&fidx, msg->message + 0, 4);
       std::memcpy(&slot_idx, msg->message + 4, 4);
       std::memcpy(&flags, msg->message + 8, 4);
-      if (msg->message_size >= 20) {
-        std::memcpy(&min_present_seq, msg->message + 12, 8);
+      if (msg->message_size >= 16) {
+        std::memcpy(&expected_token, msg->message + 12, 4);
       }
       const bool skip_overlay = (flags & 1u) != 0;
-      if (!skip_overlay && min_present_seq > 0) {
+      bool wait_ok = true;
+      {
         std::unique_lock<std::mutex> lk(st->present_mu);
-        bool ok_wait = st->present_cv.wait_for(lk, std::chrono::milliseconds(3000), [&] {
-          return st->present_seq >= min_present_seq || st->should_exit.load() || g_sig_stop.load();
-        });
-        if (!ok_wait) {
-          std::fprintf(stderr,
-                       "[SinhalaDirectCap] WARN: timed out waiting for present_seq>=%llu (at %llu) at frame %u\n",
-                       static_cast<unsigned long long>(min_present_seq),
-                       static_cast<unsigned long long>(st->present_seq),
-                       fidx);
+        if (!skip_overlay) {
+          if (expected_token != 0) {
+            wait_ok = st->present_cv.wait_for(lk, std::chrono::milliseconds(4000), [&] {
+              return (!st->raster_in_progress && st->presented_token == expected_token) ||
+                     st->should_exit.load() || g_sig_stop.load();
+            });
+            if (!wait_ok) {
+              std::fprintf(stderr,
+                           "[SinhalaDirectCap] ERROR: timed out waiting for frame token=0x%06x "
+                           "(presented=0x%06x, raster=%d) at frame %u\n",
+                           expected_token, st->presented_token,
+                           st->raster_in_progress ? 1 : 0, fidx);
+            }
+          } else {
+            // Overlay-reuse path: still ensure Raster Thread is not mid-draw on `st->color_tex`.
+            wait_ok = st->present_cv.wait_for(lk, std::chrono::milliseconds(4000), [&] {
+              return !st->raster_in_progress || st->should_exit.load() || g_sig_stop.load();
+            });
+          }
+          if (wait_ok) {
+            st->capture_in_progress = true;
+          }
         }
       }
-      if (CaptureDirectFrameToShm(*st, fidx, slot_idx, flags)) {
+      if (wait_ok && CaptureDirectFrameToShm(*st, fidx, slot_idx, flags)) {
         status = 0;
+      }
+      if (!skip_overlay) {
+        {
+          std::lock_guard<std::mutex> lk(st->present_mu);
+          st->capture_in_progress = false;
+        }
+        st->present_cv.notify_all();
       }
     }
     if (msg->response_handle && st->engine) {
@@ -1119,17 +1170,19 @@ static const char* kStraightRgbaFlipFs = R"GLSL(
   )GLSL";
 
 // Exact ITU-R BT.709 limited-range (16..235 / 16..240) packed 4-byte-per-RGBA8 NV12 shaders!
+// `uVRange = (v_min, v_span)` crops out the hidden 4-row Frame-ID tag strip when reading `st.color_tex` directly.
 static const char* kNv12YFs = R"GLSL(
     precision highp float;
     uniform sampler2D sTex;
     uniform vec2 uSize;
+    uniform vec2 uVRange;
     float rgbToY709(vec3 rgb) {
       return clamp(16.0 / 255.0 + dot(rgb, vec3(0.18258588, 0.61423059, 0.06200706)), 16.0 / 255.0, 235.0 / 255.0);
     }
     void main() {
       float qx = floor(gl_FragCoord.x);
       float py = floor(gl_FragCoord.y);
-      float v = 1.0 - (py + 0.5) / uSize.y;
+      float v = uVRange.x + (1.0 - (py + 0.5) / uSize.y) * uVRange.y;
       float bx = qx * 4.0;
       float y0 = rgbToY709(texture2D(sTex, vec2((bx + 0.5) / uSize.x, v)).rgb);
       float y1 = rgbToY709(texture2D(sTex, vec2((bx + 1.5) / uSize.x, v)).rgb);
@@ -1143,6 +1196,7 @@ static const char* kNv12UvFs = R"GLSL(
     precision highp float;
     uniform sampler2D sTex;
     uniform vec2 uSize;
+    uniform vec2 uVRange;
     vec2 rgbToUv709(vec3 rgb) {
       float u = 128.0 / 255.0 + dot(rgb, vec3(-0.10064373, -0.33857195, 0.43921569));
       float v = 128.0 / 255.0 + dot(rgb, vec3(0.43921569, -0.39894216, -0.04027353));
@@ -1151,7 +1205,7 @@ static const char* kNv12UvFs = R"GLSL(
     void main() {
       float qx = floor(gl_FragCoord.x);
       float py = floor(gl_FragCoord.y);
-      float v = 1.0 - (py * 2.0 + 1.0) / uSize.y;
+      float v = uVRange.x + (1.0 - (py * 2.0 + 1.0) / uSize.y) * uVRange.y;
       float bx = qx * 4.0;
       vec2 uv0 = rgbToUv709(texture2D(sTex, vec2((bx + 1.0) / uSize.x, v)).rgb);
       vec2 uv1 = rgbToUv709(texture2D(sTex, vec2((bx + 3.0) / uSize.x, v)).rgb);
@@ -1540,6 +1594,8 @@ struct DirectCaptureState {
   DirectCaptureMode mode = DirectCaptureMode::kNone;
   int out_w = 0;
   int out_h = 0;
+  int tag_rows = 4;
+  int fbo_h = 0;
   int total_frames = 0;
   int blur_w = 64;
   int blur_h = 64;
@@ -1586,8 +1642,8 @@ struct DirectCaptureState {
   GLint b_aPos = -1, b_aTex = -1, b_uTex = -1, b_uStep = -1, b_uThresh = -1;
   GLint c_aPos = -1, c_aTex = -1, c_uScene = -1, c_uBlur = -1, c_uMode = -1, c_uInt = -1, c_uTime = -1;
   GLint o_aPos = -1, o_aTex = -1, o_uTex = -1;
-  GLint ny_aPos = -1, ny_aTex = -1, ny_uTex = -1, ny_uSize = -1;
-  GLint nu_aPos = -1, nu_aTex = -1, nu_uTex = -1, nu_uSize = -1;
+  GLint ny_aPos = -1, ny_aTex = -1, ny_uTex = -1, ny_uSize = -1, ny_uVRange = -1;
+  GLint nu_aPos = -1, nu_aTex = -1, nu_uTex = -1, nu_uSize = -1, nu_uVRange = -1;
   GLint sf_aPos = -1, sf_aTex = -1, sf_uTex = -1;
 
   bool gl_initialized = false;
@@ -1617,6 +1673,8 @@ static bool InitDirectCapture(
   dc.mode = mode;
   dc.out_w = out_w;
   dc.out_h = out_h;
+  dc.tag_rows = 4;
+  dc.fbo_h = out_h + dc.tag_rows;
   dc.total_frames = total_frames;
   dc.blur_w = std::max(64, out_w / 2);
   dc.blur_h = std::max(64, out_h / 2);
@@ -1690,10 +1748,12 @@ static bool InitDirectCapture(
     dc.ny_aTex = glGetAttribLocation(dc.nv12_y_prog, "aTexCoord");
     dc.ny_uTex = glGetUniformLocation(dc.nv12_y_prog, "sTex");
     dc.ny_uSize = glGetUniformLocation(dc.nv12_y_prog, "uSize");
+    dc.ny_uVRange = glGetUniformLocation(dc.nv12_y_prog, "uVRange");
     dc.nu_aPos = glGetAttribLocation(dc.nv12_uv_prog, "aPosition");
     dc.nu_aTex = glGetAttribLocation(dc.nv12_uv_prog, "aTexCoord");
     dc.nu_uTex = glGetUniformLocation(dc.nv12_uv_prog, "sTex");
     dc.nu_uSize = glGetUniformLocation(dc.nv12_uv_prog, "uSize");
+    dc.nu_uVRange = glGetUniformLocation(dc.nv12_uv_prog, "uVRange");
     if (!CreateFboTarget(out_w / 4, out_h, dc.y_fbo, dc.y_tex) ||
         !CreateFboTarget(out_w / 4, out_h / 2, dc.uv_fbo, dc.uv_tex)) {
       return false;
@@ -1805,6 +1865,21 @@ static bool CaptureDirectFrameToShm(
        1.0f,  1.0f, 1.0f, 1.0f,
   };
 
+  const float tag_v_min = static_cast<float>(dc->tag_rows) / static_cast<float>(std::max(1, dc->fbo_h));
+  const float tag_v_span = static_cast<float>(dc->out_h) / static_cast<float>(std::max(1, dc->fbo_h));
+  const float overlay_verts[16] = {
+      -1.0f, -1.0f, 0.0f, tag_v_min,
+       1.0f, -1.0f, 1.0f, tag_v_min,
+      -1.0f,  1.0f, 0.0f, 1.0f,
+       1.0f,  1.0f, 1.0f, 1.0f,
+  };
+  const float straight_verts[16] = {
+      -1.0f, -1.0f, 0.0f, 1.0f,
+       1.0f, -1.0f, 1.0f, 1.0f,
+      -1.0f,  1.0f, 0.0f, tag_v_min,
+       1.0f,  1.0f, 1.0f, tag_v_min,
+  };
+
   uint8_t* dst_ptr = dc->shm_ptr + static_cast<size_t>(slot_idx) * dc->slot_bytes;
 
   if (dc->mode == DirectCaptureMode::kStraightRgba) {
@@ -1816,9 +1891,9 @@ static bool CaptureDirectFrameToShm(
     glBindTexture(GL_TEXTURE_2D, st.color_tex);
     glUniform1i(dc->sf_uTex, 0);
     glEnableVertexAttribArray(dc->sf_aPos);
-    glVertexAttribPointer(dc->sf_aPos, 2, GL_FLOAT, GL_FALSE, 16, kQuadVerts);
+    glVertexAttribPointer(dc->sf_aPos, 2, GL_FLOAT, GL_FALSE, 16, straight_verts);
     glEnableVertexAttribArray(dc->sf_aTex);
-    glVertexAttribPointer(dc->sf_aTex, 2, GL_FLOAT, GL_FALSE, 16, kQuadVerts + 2);
+    glVertexAttribPointer(dc->sf_aTex, 2, GL_FLOAT, GL_FALSE, 16, straight_verts + 2);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray(dc->sf_aPos);
     glDisableVertexAttribArray(dc->sf_aTex);
@@ -1829,6 +1904,7 @@ static bool CaptureDirectFrameToShm(
 
   // DIRECT_NV12 mode
   GLuint final_tex = st.color_tex;
+  bool final_is_flutter_fbo = true;
   if (!flutter_opaque && !dc->slide_paths.empty()) {
     const int slide_cnt = static_cast<int>(dc->slide_paths.size());
     const int denom = std::max(1, dc->total_frames);
@@ -1896,6 +1972,7 @@ static bool CaptureDirectFrameToShm(
 
     GLuint target_fbo = dc->scene_fbo;
     final_tex = dc->scene_tex;
+    final_is_flutter_fbo = false;
 
     // Pass 1B: Multi-pass 2-FBO PingPongPostFx (modes 1..8, 0 GPU passes when inactive!)
     const int pmode = static_cast<int>(fp.post_fx_mode + 0.5f);
@@ -1964,8 +2041,8 @@ static bool CaptureDirectFrameToShm(
       final_tex = dc->post_tex;
     }
 
-    // Pass 2: Composite Flutter Skia premultiplied RGBA FBO (`st.color_tex`) ON TOP
-    // using EXACT Android `glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`!
+    // Pass 2: Composite Flutter Skia premultiplied RGBA FBO (`st.color_tex`, cropping out bottom 4 tag rows!)
+    // ON TOP using EXACT Android `glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`!
     if (!skip_overlay) {
       glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
       glViewport(0, 0, dc->out_w, dc->out_h);
@@ -1976,9 +2053,9 @@ static bool CaptureDirectFrameToShm(
       glBindTexture(GL_TEXTURE_2D, st.color_tex);
       glUniform1i(dc->o_uTex, 0);
       glEnableVertexAttribArray(dc->o_aPos);
-      glVertexAttribPointer(dc->o_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
+      glVertexAttribPointer(dc->o_aPos, 2, GL_FLOAT, GL_FALSE, 16, overlay_verts);
       glEnableVertexAttribArray(dc->o_aTex);
-      glVertexAttribPointer(dc->o_aTex, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts + 2);
+      glVertexAttribPointer(dc->o_aTex, 2, GL_FLOAT, GL_FALSE, 16, overlay_verts + 2);
       glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
       glDisableVertexAttribArray(dc->o_aPos);
       glDisableVertexAttribArray(dc->o_aTex);
@@ -1990,6 +2067,8 @@ static bool CaptureDirectFrameToShm(
   const int y_w = dc->out_w / 4;
   const int uv_h = dc->out_h / 2;
   const size_t y_bytes = static_cast<size_t>(dc->out_w) * static_cast<size_t>(dc->out_h);
+  const float nv_v_min = final_is_flutter_fbo ? tag_v_min : 0.0f;
+  const float nv_v_span = final_is_flutter_fbo ? tag_v_span : 1.0f;
 
   glDisable(GL_BLEND);
   glBindFramebuffer(GL_FRAMEBUFFER, dc->y_fbo);
@@ -1999,6 +2078,7 @@ static bool CaptureDirectFrameToShm(
   glBindTexture(GL_TEXTURE_2D, final_tex);
   glUniform1i(dc->ny_uTex, 0);
   glUniform2f(dc->ny_uSize, static_cast<float>(dc->out_w), static_cast<float>(dc->out_h));
+  glUniform2f(dc->ny_uVRange, nv_v_min, nv_v_span);
   glEnableVertexAttribArray(dc->ny_aPos);
   glVertexAttribPointer(dc->ny_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
   if (dc->ny_aTex >= 0) {
@@ -2017,6 +2097,7 @@ static bool CaptureDirectFrameToShm(
   glBindTexture(GL_TEXTURE_2D, final_tex);
   glUniform1i(dc->nu_uTex, 0);
   glUniform2f(dc->nu_uSize, static_cast<float>(dc->out_w), static_cast<float>(dc->out_h));
+  glUniform2f(dc->nu_uVRange, nv_v_min, nv_v_span);
   glEnableVertexAttribArray(dc->nu_aPos);
   glVertexAttribPointer(dc->nu_aPos, 2, GL_FLOAT, GL_FALSE, 16, kFboVerts);
   if (dc->nu_aTex >= 0) {
@@ -2259,14 +2340,17 @@ int main(int argc, char** argv) {
   }
 
   // Notify display & initial window metrics (in Direct Capture mode, root FBO IS the
-  // full 1080x1920 render target at `pixel_ratio = outW / stageW`, ZERO toImage() copy!)
+  // full `outW x (outH + 4)` render target: top `outH` rows = exact video stage,
+  // bottom 4 invisible rows = exact 24-bit Frame-ID token strip for zero-race Raster sync!)
+  const size_t flutter_win_h =
+      (st.direct_cap != nullptr) ? static_cast<size_t>(direct_cap_state.fbo_h) : win_h;
   FlutterEngineDisplay disp = {};
   disp.struct_size = sizeof(FlutterEngineDisplay);
   disp.display_id = 0;
   disp.single_display = true;
   disp.refresh_rate = 120.0;
   disp.width = win_w;
-  disp.height = win_h;
+  disp.height = flutter_win_h;
   disp.device_pixel_ratio = pixel_ratio;
   FlutterEngineNotifyDisplayUpdate(
       engine, kFlutterEngineDisplaysUpdateTypeStartup, &disp, 1);
@@ -2274,7 +2358,7 @@ int main(int argc, char** argv) {
   FlutterWindowMetricsEvent metrics = {};
   metrics.struct_size = sizeof(FlutterWindowMetricsEvent);
   metrics.width = win_w;
-  metrics.height = win_h;
+  metrics.height = flutter_win_h;
   metrics.pixel_ratio = pixel_ratio;
   metrics.display_id = 0;
   metrics.view_id = 0;
