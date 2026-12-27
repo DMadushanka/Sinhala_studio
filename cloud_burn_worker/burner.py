@@ -252,6 +252,7 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
         "overlayCudaBaseFmt": "nv12",
         "overlayCudaOvlFmt": "rgba",
         "hasScaleCudaRgba": False,
+        "hasDirectViaOverlayCuda": False,
     }
 
     if gpu_name and "h264_nvenc" in encoders_txt:
@@ -359,6 +360,34 @@ def detect_gpu_capabilities(ffmpeg_bin: str = "ffmpeg") -> Dict[str, Any]:
                     caps["hasScaleCudaRgba"] = sc_probe.returncode == 0
                 except Exception:
                     caps["hasScaleCudaRgba"] = False
+
+                # Live 1-frame smoke test for in-graph `color=...,hwupload_cuda` + `overlay_cuda`
+                # (used when Flutter renders full opaque BG+Overlay RGBA frames & scale_cuda=OFF)
+                if caps["hasOverlayCuda"] and caps["overlayCudaOvlFmt"] == "rgba" and not caps["hasScaleCudaRgba"]:
+                    try:
+                        base_cu_fmt = str(caps["overlayCudaBaseFmt"] or "yuv420p")
+                        dvo_probe = subprocess.run(
+                            [
+                                ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                                "-init_hw_device", "cuda=cuda:0",
+                                "-filter_hw_device", "cuda",
+                                "-f", "lavfi", "-i", "color=c=red:s=320x240:r=24:d=0.1",
+                                "-filter_complex",
+                                f"color=c=black:s=320x240:r=24,format={base_cu_fmt},setsar=1,hwupload_cuda[vblk_cu];"
+                                f"[0:v]format=rgba,setsar=1,hwupload_cuda[vovl_cu];"
+                                f"[vblk_cu][vovl_cu]overlay_cuda=0:0:shortest=1[v]",
+                                "-map", "[v]",
+                                "-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "20", "-b:v", "0",
+                                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                                "-f", "null", "-",
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=12,
+                        )
+                        caps["hasDirectViaOverlayCuda"] = dvo_probe.returncode == 0
+                    except Exception:
+                        caps["hasDirectViaOverlayCuda"] = False
         except Exception as nv_exc:
             print(f"  [NVENC probe exception] {nv_exc}")
     elif "h264_qsv" in encoders_txt and os.name == "nt":
@@ -530,18 +559,73 @@ def _build_audio_fx_filters(fx: Any, total_dur_sec: float = 0.0, include_volume:
     return chain
 
 
+_FALLBACK_SINHALA_FONT_CACHE: Optional[str] = None
+
+
 def _find_fallback_sinhala_font() -> Optional[str]:
-    candidates = [
+    """Finds a genuine Sinhala-capable TrueType/OpenType font on Linux/Windows
+    BEFORE ever falling back to DejaVu (which has zero Sinhala glyphs!)."""
+    global _FALLBACK_SINHALA_FONT_CACHE
+    if _FALLBACK_SINHALA_FONT_CACHE and os.path.isfile(_FALLBACK_SINHALA_FONT_CACHE):
+        return _FALLBACK_SINHALA_FONT_CACHE
+
+    priority_candidates = [
         "/usr/share/fonts/truetype/noto/NotoSansSinhala-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansSinhala-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSinhalaUI-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSinhalaUI-Regular.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansSinhala-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansSinhala-Regular.ttf",
+        "/usr/share/fonts/truetype/sinhala/lklug.ttf",
+        "/usr/share/fonts/truetype/lklug/lklug.ttf",
         r"C:\Windows\Fonts\NirmalaB.ttf",
+        r"C:\Windows\Fonts\Nirmala.ttf",
         r"C:\Windows\Fonts\iskpotab.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\iskpota.ttf",
     ]
-    for c in candidates:
-        if os.path.exists(c):
+    for c in priority_candidates:
+        if os.path.isfile(c):
+            _FALLBACK_SINHALA_FONT_CACHE = c
+            return c
+
+    # Recursive scan of Linux font directories for ANY installed Sinhala font
+    sinhala_hits: List[Tuple[int, str]] = []
+    for root_dir in ("/usr/share/fonts", "/usr/local/share/fonts"):
+        if not os.path.isdir(root_dir):
+            continue
+        for cur_dir, _, files in os.walk(root_dir):
+            for fname in files:
+                low = fname.lower()
+                if not low.endswith((".ttf", ".otf")):
+                    continue
+                if "sinhala" not in low and "lklug" not in low:
+                    continue
+                full_p = os.path.join(cur_dir, fname)
+                rank = 50
+                if "notosanssinhala" in low and "bold" in low:
+                    rank = 100
+                elif "notosanssinhala" in low:
+                    rank = 90
+                elif "notoserifsinhala" in low:
+                    rank = 80
+                elif "sinhala" in low and "bold" in low:
+                    rank = 75
+                elif "lklug" in low:
+                    rank = 65
+                sinhala_hits.append((rank, full_p))
+    if sinhala_hits:
+        sinhala_hits.sort(key=lambda item: item[0], reverse=True)
+        _FALLBACK_SINHALA_FONT_CACHE = sinhala_hits[0][1]
+        return _FALLBACK_SINHALA_FONT_CACHE
+
+    # Last-resort Latin fallback if no Sinhala font exists on the machine
+    for c in (
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+    ):
+        if os.path.isfile(c):
+            _FALLBACK_SINHALA_FONT_CACHE = c
             return c
     return None
 
@@ -2518,6 +2602,54 @@ def burn_manifest(
         if k in asset_paths and os.path.exists(asset_paths[k])
     ]
 
+    # Transparent Asset Audit Log — immediately confirms every font, image & audio track loaded!
+    req_img_ovls = [
+        m for m in (scene_spec.get("overlayMediaItems") or [])
+        if isinstance(m, dict)
+        and bool(m.get("isVisible", True))
+        and str(m.get("mediaType") or "image").lower() != "video"
+    ]
+    loaded_img_ovls = sum(
+        1 for m in req_img_ovls
+        if asset_paths.get(str(m.get("assetKey") or ""))
+        and os.path.isfile(asset_paths[str(m.get("assetKey") or "")])
+    )
+    req_audio_clips = [
+        ac for ac in (audio_mix_spec.get("clips") or [])
+        if isinstance(ac, dict)
+        and bool(ac.get("isVisible", True))
+        and not bool((ac.get("fx") or {}).get("isMuted", False))
+    ]
+    loaded_audio_clips = sum(
+        1 for ac in req_audio_clips
+        if asset_paths.get(str(ac.get("assetKey") or ""))
+        and os.path.isfile(asset_paths[str(ac.get("assetKey") or "")])
+    )
+    cap_style_map = scene_spec.get("captionStyle") if isinstance(scene_spec.get("captionStyle"), dict) else {}
+    cap_font_key = str(cap_style_map.get("fontAssetKey") or cap_style_map.get("activeFontAssetKey") or "").strip()
+    cap_font_loaded = bool(cap_font_key and asset_paths.get(cap_font_key) and os.path.isfile(asset_paths[cap_font_key]))
+    fb_font = _find_fallback_sinhala_font() or ""
+    cap_font_desc = (
+        os.path.basename(asset_paths[cap_font_key])
+        if cap_font_loaded
+        else (f"fallback:{os.path.basename(fb_font)}" if fb_font else "none")
+    )
+    print(
+        f"  📦 Project Assets: {len(asset_paths)}/{len(manifest.get('assets') or {})} ready · "
+        f"BG photos={len(image_paths)}/{len(manifest.get('imageAssetKeys') or [])} · "
+        f"Overlay images={loaded_img_ovls}/{len(req_img_ovls)} · "
+        f"Primary audio={'YES' if (audio_path and os.path.isfile(audio_path)) else 'NO'} · "
+        f"Extra audio={loaded_audio_clips}/{len(req_audio_clips)} · "
+        f"Caption font={cap_font_desc}",
+        flush=True,
+    )
+    if cap_font_key and not cap_font_loaded:
+        print(f"  ⚠️ WARNING: Caption custom font asset `{cap_font_key}` missing from loaded assets!", flush=True)
+    if loaded_img_ovls < len(req_img_ovls):
+        print(f"  ⚠️ WARNING: {len(req_img_ovls) - loaded_img_ovls} overlay image(s) missing from loaded assets!", flush=True)
+    if loaded_audio_clips < len(req_audio_clips):
+        print(f"  ⚠️ WARNING: {len(req_audio_clips) - loaded_audio_clips} extra music/audio clip(s) missing from loaded assets!", flush=True)
+
     if duration_sec <= 0.6:
         for cand in (audio_path, video_path):
             d = _probe_duration(cand, ffprobe_bin)
@@ -2695,7 +2827,10 @@ def burn_manifest(
                         chain.extend(_build_audio_fx_filters(main_fx, duration_sec, include_volume=True))
                         for ds, de in duck_intervals:
                             chain.append(f"volume=enable='between(t,{ds:.3f},{de:.3f})':volume={duck_lvl:.3f}")
-                        chain.append(f"atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS")
+                        chain.append(
+                            f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                            f"atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS"
+                        )
                         filter_parts_loc.append(f"[{audio_in_idx}:a]{','.join(chain)}[{out_label}]")
                         audio_labels_loc.append(f"[{out_label}]")
                     else:
@@ -2725,7 +2860,10 @@ def burn_manifest(
                         post_chain = _build_audio_fx_filters(main_fx, duration_sec, include_volume=True)
                         for ds, de in duck_intervals:
                             post_chain.append(f"volume=enable='between(t,{ds:.3f},{de:.3f})':volume={duck_lvl:.3f}")
-                        post_chain.append(f"atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS")
+                        post_chain.append(
+                            f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                            f"atrim=duration={duration_sec:.3f},asetpts=PTS-STARTPTS"
+                        )
                         filter_parts_loc.append(
                             f"{''.join(part_out_labels)}amix=inputs={len(part_out_labels)}:duration=longest:"
                             f"dropout_transition=0:normalize=0,{','.join(post_chain)}[{out_label}]"
@@ -2747,6 +2885,7 @@ def burn_manifest(
                     chain.extend(_build_audio_fx_filters(main_fx, duration_sec, include_volume=True))
                     for ds, de in duck_intervals:
                         chain.append(f"volume=enable='between(t,{ds:.3f},{de:.3f})':volume={duck_lvl:.3f}")
+                    chain.append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
                     filter_parts_loc.append(f"[{audio_in_idx}:a]{','.join(chain)}[{out_label}]")
                     audio_labels_loc.append(f"[{out_label}]")
 
@@ -3044,10 +3183,16 @@ def burn_manifest(
                 ap = asset_paths.get(str(aclip.get("assetKey") or ""), "")
                 if not ap or not os.path.exists(ap):
                     continue
+                if not _has_audio_stream(ap, ffprobe_bin):
+                    print(f"  ⚠️ Skipping extra audio clip #{idx_ac + 1} (no audio stream in {os.path.basename(ap)})")
+                    continue
                 trim_s = max(0.0, float(aclip.get("trimStartSeconds") or 0.0))
                 trim_e = float(aclip.get("trimEndSeconds") or 0.0)
                 tl_start_ms = max(0, int(round(float(aclip.get("timelineStartSeconds") or 0.0) * 1000)))
                 spd = _clamp(float(fx.get("speed") if fx.get("speed") is not None else 1.0), 0.5, 2.0)
+                src_dur = float(aclip.get("sourceDurationSeconds") or 0.0)
+                if src_dur <= 0.05:
+                    src_dur = _probe_duration(ap, ffprobe_bin)
 
                 ii = add_in(["-i", ap])
                 a_chain: List[str] = []
@@ -3056,16 +3201,23 @@ def burn_manifest(
                     clip_dur = (trim_e - trim_s) / spd
                 elif trim_s > 0.01:
                     a_chain.append(f"atrim=start={trim_s:.4f}")
-                    clip_dur = max(0.2, float(aclip.get("sourceDurationSeconds") or 0.0) - trim_s) / spd
+                    clip_dur = max(0.2, src_dur - trim_s) / spd
                 else:
-                    clip_dur = max(0.2, float(aclip.get("sourceDurationSeconds") or 0.0)) / spd
+                    clip_dur = max(0.2, src_dur) / spd
                 a_chain.append("asetpts=PTS-STARTPTS")
                 a_chain.extend(_build_audio_fx_filters(fx, clip_dur, include_volume=True))
+                a_chain.append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
                 if tl_start_ms > 0:
                     a_chain.append(f"adelay={tl_start_ms}:all=1")
                 albl = f"asclip{idx_ac}"
                 filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
                 audio_labels_loc.append(f"[{albl}]")
+                clip_name = str(aclip.get("name") or os.path.basename(ap))
+                print(
+                    f"  🎵 Mixing extra audio clip #{idx_ac + 1}: {clip_name} "
+                    f"(start={tl_start_ms / 1000.0:.2f}s, dur={clip_dur:.2f}s)",
+                    flush=True,
+                )
 
             return ffmpeg_inputs_loc, filter_parts_loc, audio_labels_loc, cur_v_loc, grade_filters_loc
 
@@ -3240,174 +3392,154 @@ def burn_manifest(
             )
             pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
 
-            proc_holder: Dict[str, Any] = {
-                "proc": None,
-                "err_thread": None,
-                "stderr": [],
-                "broken": False,
-                "used_cuda_overlay": False,
-            }
-            last_rep_holder = {"t": 0.0, "log_t": 0.0}
+            def _run_flutter_pass(force_disable_cuda_ovl: bool) -> Dict[str, Any]:
+                proc_holder: Dict[str, Any] = {
+                    "proc": None,
+                    "err_thread": None,
+                    "stderr": [],
+                    "broken": False,
+                    "used_cuda_overlay": False,
+                }
+                last_rep_holder = {"t": 0.0, "log_t": 0.0}
 
-            def _on_flutter_frame(fidx: int, fw: int, fh: int, raw_bytes: bytes) -> None:
-                if proc_holder["proc"] is None:
-                    ff_in_full = list(ff_in) + [
-                        "-f", "rawvideo",
-                        "-pix_fmt", "rgba",
-                        "-s", f"{fw}x{fh}",
-                        "-r", str(fps),
-                        "-i", "pipe:0",
-                    ]
-                    f_parts_full = list(f_parts)
-                    use_cuda_scale_direct = (
-                        (not is_gif)
-                        and render_bg_photos_in_flutter
-                        and encoder == "h264_nvenc"
-                        and bool(gpu_caps.get("hasScaleCudaRgba"))
-                    )
-                    # When `scale_cuda` can't convert RGBA->NV12 directly, `overlay_cuda` (yuv420p+rgba)
-                    # DOES convert 1080x1920 RGBA -> YUV420P 100% on Tesla T4 CUDA cores (0% CPU swscale)!
-                    use_cuda_direct_via_overlay = (
-                        (not is_gif)
-                        and render_bg_photos_in_flutter
-                        and (not use_cuda_scale_direct)
-                        and (fw, fh) == (width, height)
-                        and encoder == "h264_nvenc"
-                        and bool(gpu_caps.get("hasOverlayCuda"))
-                        and str(gpu_caps.get("overlayCudaOvlFmt") or "") == "rgba"
-                    )
-                    use_cuda_ovl = (
-                        (not is_gif)
-                        and (not render_bg_photos_in_flutter)
-                        and (fw, fh) == (width, height)
-                        and encoder == "h264_nvenc"
-                        and bool(gpu_caps.get("hasOverlayCuda"))
-                    )
-                    if render_bg_photos_in_flutter:
-                        if use_cuda_scale_direct:
-                            f_parts_full.append(
-                                f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda,"
-                                f"scale_cuda={width}:{height}:format=nv12,setsar=1[vfinal]"
-                            )
-                            proc_holder["used_cuda_overlay"] = True
-                        elif use_cuda_direct_via_overlay:
-                            base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "yuv420p")
-                            f_parts_full.append(
-                                f"color=c=black:s={width}x{height}:r={fps},format={base_cu_fmt},hwupload_cuda[vblk_cu]"
-                            )
-                            f_parts_full.append(f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda[vovl_cu]")
-                            f_parts_full.append("[vblk_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
-                            proc_holder["used_cuda_overlay"] = True
-                        elif (fw, fh) != (width, height):
-                            f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos,setsar=1[vfinal]")
-                        else:
-                            f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
-                    elif use_cuda_ovl:
-                        base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "nv12")
-                        ovl_cu_fmt = str(gpu_caps.get("overlayCudaOvlFmt") or "rgba")
-                        f_parts_full.append(f"[{cur_v_base}]format={base_cu_fmt},hwupload_cuda[vbase_cu]")
-                        f_parts_full.append(f"[{pipe_input_idx}:v]format={ovl_cu_fmt},hwupload_cuda[vovl_cu]")
-                        f_parts_full.append("[vbase_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
-                        proc_holder["used_cuda_overlay"] = True
-                    else:
-                        if (fw, fh) != (width, height):
-                            f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos[vovl]")
-                            f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1:format=yuv420:eval=init[vfinal]")
-                        else:
-                            f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1:format=yuv420:eval=init[vfinal]")
-
-                    cmd_fw = _finalize_ffmpeg_cmd(
-                        ff_in_full,
-                        f_parts_full,
-                        list(a_labels),
-                        "vfinal",
-                        cuda_frames=(use_cuda_ovl or use_cuda_scale_direct or use_cuda_direct_via_overlay),
-                    )
-                    p_fw = subprocess.Popen(
-                        cmd_fw,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
-                    )
-                    proc_holder["proc"] = p_fw
-
-                    def _drain_fw() -> None:
-                        if not p_fw.stderr:
-                            return
-                        for raw in p_fw.stderr:
-                            proc_holder["stderr"].append(raw.decode("utf-8", errors="ignore").strip())
-                            if len(proc_holder["stderr"]) > 60:
-                                proc_holder["stderr"].pop(0)
-
-                    et = threading.Thread(target=_drain_fw, daemon=True)
-                    et.start()
-                    proc_holder["err_thread"] = et
-
-                p_fw = proc_holder["proc"]
-                if p_fw is None or p_fw.stdin is None or proc_holder["broken"]:
-                    return
-                if p_fw.poll() is not None:
-                    proc_holder["broken"] = True
-                    return
-                try:
-                    p_fw.stdin.write(raw_bytes)
-                except BrokenPipeError:
-                    proc_holder["broken"] = True
-
-            def _on_flutter_progress(frac: float, msg: str) -> None:
-                now_t = time.time()
-                if now_t - last_rep_holder["t"] >= 1.1 or frac >= 0.999:
-                    last_rep_holder["t"] = now_t
-                    report(0.12 + frac * 0.80, f"{gpu_label} · {msg}")
-                if now_t - last_rep_holder["log_t"] >= 12.0 or frac >= 0.999:
-                    last_rep_holder["log_t"] = now_t
-                    print(f"  ▶ {msg}", flush=True)
-
-            report(0.10, f"Starting {engine_label} WYSIWYG Engine on {gpu_label}...")
-            try:
-                if flutter_native_ready:
-                    try:
-                        fw_stats = stream_flutter_native_frames(
-                            manifest=web_manifest,
-                            asset_paths=flutter_assets,
-                            on_frame=_on_flutter_frame,
-                            on_progress=_on_flutter_progress,
-                            is_cancelled=is_cancelled,
-                            fallback_font_path=_find_fallback_sinhala_font() or "",
-                        )
-                    except Exception as gpu_emb_err:
-                        # If GPU EGL embedder failed before writing a completed file,
-                        # automatically retry cleanly with native CPU `flutter_tester`
-                        # before ever dropping down to Pillow!
-                        if (
-                            (is_cancelled and is_cancelled())
-                            or "cancelled" in str(gpu_emb_err).lower()
-                            or os.environ.get("SINHALA_DISABLE_GPU_EMBEDDER") == "1"
-                        ):
-                            raise
-                        p_prev = proc_holder["proc"]
-                        if p_prev is not None:
+                def _cleanup_ff_proc() -> None:
+                    p_prev = proc_holder["proc"]
+                    if p_prev is not None:
+                        try:
+                            if p_prev.stdin:
+                                p_prev.stdin.close()
+                        except Exception:
+                            pass
+                        try:
+                            p_prev.terminate()
+                            p_prev.wait(timeout=4)
+                        except Exception:
                             try:
-                                if p_prev.stdin:
-                                    p_prev.stdin.close()
+                                p_prev.kill()
                             except Exception:
                                 pass
-                            try:
-                                p_prev.terminate()
-                                p_prev.wait(timeout=3)
-                            except Exception:
-                                try:
-                                    p_prev.kill()
-                                except Exception:
-                                    pass
-                        proc_holder["proc"] = None
-                        proc_holder["err_thread"] = None
-                        proc_holder["stderr"] = []
-                        proc_holder["broken"] = False
-                        proc_holder["used_cuda_overlay"] = False
-                        print(f"⚠️ GPU EGL embedder note ({gpu_emb_err}); retrying with CPU Skia flutter_tester...")
-                        prev_disable = os.environ.get("SINHALA_DISABLE_GPU_EMBEDDER")
-                        os.environ["SINHALA_DISABLE_GPU_EMBEDDER"] = "1"
+                    proc_holder["proc"] = None
+                    proc_holder["err_thread"] = None
+                    proc_holder["stderr"] = []
+                    proc_holder["broken"] = False
+
+                def _on_flutter_frame(fidx: int, fw: int, fh: int, raw_bytes: bytes) -> None:
+                    if proc_holder["proc"] is None:
+                        ff_in_full = list(ff_in) + [
+                            "-f", "rawvideo",
+                            "-pix_fmt", "rgba",
+                            "-s", f"{fw}x{fh}",
+                            "-r", str(fps),
+                            "-i", "pipe:0",
+                        ]
+                        f_parts_full = list(f_parts)
+                        allow_cuda_ovl = not force_disable_cuda_ovl
+                        use_cuda_scale_direct = (
+                            allow_cuda_ovl
+                            and (not is_gif)
+                            and render_bg_photos_in_flutter
+                            and encoder == "h264_nvenc"
+                            and bool(gpu_caps.get("hasScaleCudaRgba"))
+                        )
+                        use_cuda_direct_via_overlay = (
+                            allow_cuda_ovl
+                            and (not is_gif)
+                            and render_bg_photos_in_flutter
+                            and (not use_cuda_scale_direct)
+                            and (fw, fh) == (width, height)
+                            and encoder == "h264_nvenc"
+                            and bool(gpu_caps.get("hasDirectViaOverlayCuda"))
+                        )
+                        use_cuda_ovl = (
+                            allow_cuda_ovl
+                            and (not is_gif)
+                            and (not render_bg_photos_in_flutter)
+                            and (fw, fh) == (width, height)
+                            and encoder == "h264_nvenc"
+                            and bool(gpu_caps.get("hasOverlayCuda"))
+                        )
+                        if render_bg_photos_in_flutter:
+                            if use_cuda_scale_direct:
+                                f_parts_full.append(
+                                    f"[{pipe_input_idx}:v]format=rgba,hwupload_cuda,"
+                                    f"scale_cuda={width}:{height}:format=nv12,setsar=1[vfinal]"
+                                )
+                                proc_holder["used_cuda_overlay"] = True
+                            elif use_cuda_direct_via_overlay:
+                                base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "yuv420p")
+                                f_parts_full.append(
+                                    f"color=c=black:s={width}x{height}:r={fps},format={base_cu_fmt},setsar=1,hwupload_cuda[vblk_cu]"
+                                )
+                                f_parts_full.append(f"[{pipe_input_idx}:v]format=rgba,setsar=1,hwupload_cuda[vovl_cu]")
+                                f_parts_full.append("[vblk_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
+                                proc_holder["used_cuda_overlay"] = True
+                            elif (fw, fh) != (width, height):
+                                f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos,setsar=1[vfinal]")
+                            else:
+                                f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1[vfinal]")
+                        elif use_cuda_ovl:
+                            base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "nv12")
+                            ovl_cu_fmt = str(gpu_caps.get("overlayCudaOvlFmt") or "rgba")
+                            f_parts_full.append(f"[{cur_v_base}]format={base_cu_fmt},hwupload_cuda[vbase_cu]")
+                            f_parts_full.append(f"[{pipe_input_idx}:v]format={ovl_cu_fmt},hwupload_cuda[vovl_cu]")
+                            f_parts_full.append("[vbase_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
+                            proc_holder["used_cuda_overlay"] = True
+                        else:
+                            if (fw, fh) != (width, height):
+                                f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos[vovl]")
+                                f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1:format=yuv420:eval=init[vfinal]")
+                            else:
+                                f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1:format=yuv420:eval=init[vfinal]")
+
+                        cmd_fw = _finalize_ffmpeg_cmd(
+                            ff_in_full,
+                            f_parts_full,
+                            list(a_labels),
+                            "vfinal",
+                            cuda_frames=(use_cuda_ovl or use_cuda_scale_direct or use_cuda_direct_via_overlay),
+                        )
+                        p_fw = subprocess.Popen(
+                            cmd_fw,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                        )
+                        proc_holder["proc"] = p_fw
+
+                        def _drain_fw() -> None:
+                            if not p_fw.stderr:
+                                return
+                            for raw in p_fw.stderr:
+                                proc_holder["stderr"].append(raw.decode("utf-8", errors="ignore").strip())
+                                if len(proc_holder["stderr"]) > 60:
+                                    proc_holder["stderr"].pop(0)
+
+                        et = threading.Thread(target=_drain_fw, daemon=True)
+                        et.start()
+                        proc_holder["err_thread"] = et
+
+                    p_fw = proc_holder["proc"]
+                    if p_fw is None or p_fw.stdin is None or proc_holder["broken"]:
+                        return
+                    if p_fw.poll() is not None:
+                        proc_holder["broken"] = True
+                        return
+                    try:
+                        p_fw.stdin.write(raw_bytes)
+                    except BrokenPipeError:
+                        proc_holder["broken"] = True
+
+                def _on_flutter_progress(frac: float, msg: str) -> None:
+                    now_t = time.time()
+                    if now_t - last_rep_holder["t"] >= 1.1 or frac >= 0.999:
+                        last_rep_holder["t"] = now_t
+                        report(0.12 + frac * 0.80, f"{gpu_label} · {msg}")
+                    if now_t - last_rep_holder["log_t"] >= 12.0 or frac >= 0.999:
+                        last_rep_holder["log_t"] = now_t
+                        print(f"  ▶ {msg}", flush=True)
+
+                try:
+                    if flutter_native_ready:
                         try:
                             fw_stats = stream_flutter_native_frames(
                                 manifest=web_manifest,
@@ -3417,38 +3549,91 @@ def burn_manifest(
                                 is_cancelled=is_cancelled,
                                 fallback_font_path=_find_fallback_sinhala_font() or "",
                             )
-                        finally:
-                            if prev_disable is None:
-                                os.environ.pop("SINHALA_DISABLE_GPU_EMBEDDER", None)
-                            else:
-                                os.environ["SINHALA_DISABLE_GPU_EMBEDDER"] = prev_disable
-                else:
-                    fw_stats = stream_flutter_web_frames(
-                        manifest=web_manifest,
-                        asset_paths=flutter_assets,
-                        on_frame=_on_flutter_frame,
-                        on_progress=_on_flutter_progress,
-                        is_cancelled=is_cancelled,
-                    )
-                p_fw = proc_holder["proc"]
-                if p_fw is None:
-                    raise RuntimeError(f"{engine_label} renderer exited before emitting frame 0.")
+                        except Exception as gpu_emb_err:
+                            # If GPU EGL embedder failed before writing a completed file,
+                            # automatically retry cleanly with native CPU `flutter_tester`
+                            # before ever dropping down to Pillow!
+                            if (
+                                (is_cancelled and is_cancelled())
+                                or "cancelled" in str(gpu_emb_err).lower()
+                                or os.environ.get("SINHALA_DISABLE_GPU_EMBEDDER") == "1"
+                            ):
+                                raise
+                            _cleanup_ff_proc()
+                            proc_holder["used_cuda_overlay"] = False
+                            print(f"⚠️ GPU EGL embedder note ({gpu_emb_err}); retrying with CPU Skia flutter_tester...")
+                            prev_disable = os.environ.get("SINHALA_DISABLE_GPU_EMBEDDER")
+                            os.environ["SINHALA_DISABLE_GPU_EMBEDDER"] = "1"
+                            try:
+                                fw_stats = stream_flutter_native_frames(
+                                    manifest=web_manifest,
+                                    asset_paths=flutter_assets,
+                                    on_frame=_on_flutter_frame,
+                                    on_progress=_on_flutter_progress,
+                                    is_cancelled=is_cancelled,
+                                    fallback_font_path=_find_fallback_sinhala_font() or "",
+                                )
+                            finally:
+                                if prev_disable is None:
+                                    os.environ.pop("SINHALA_DISABLE_GPU_EMBEDDER", None)
+                                else:
+                                    os.environ["SINHALA_DISABLE_GPU_EMBEDDER"] = prev_disable
+                    else:
+                        fw_stats = stream_flutter_web_frames(
+                            manifest=web_manifest,
+                            asset_paths=flutter_assets,
+                            on_frame=_on_flutter_frame,
+                            on_progress=_on_flutter_progress,
+                            is_cancelled=is_cancelled,
+                        )
+                    p_fw = proc_holder["proc"]
+                    if p_fw is None:
+                        raise RuntimeError(f"{engine_label} renderer exited before emitting frame 0.")
+                    try:
+                        if p_fw.stdin:
+                            p_fw.stdin.flush()
+                            p_fw.stdin.close()
+                    except Exception:
+                        pass
+                    ret = p_fw.wait()
+                    if proc_holder["err_thread"]:
+                        proc_holder["err_thread"].join(timeout=4)
+                    if ret != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) < 256:
+                        tail = " | ".join(proc_holder["stderr"][-8:])[-450:]
+                        err = RuntimeError(f"FFmpeg cloud burn failed (exit {ret}): {tail}")
+                        setattr(err, "used_cuda_overlay", bool(proc_holder["used_cuda_overlay"]))
+                        raise err
+
+                    fw_stats["cudaOverlay"] = bool(proc_holder["used_cuda_overlay"])
+                    return fw_stats
+                except Exception as pass_err:
+                    was_cuda = bool(proc_holder["used_cuda_overlay"])
+                    _cleanup_ff_proc()
+                    if not hasattr(pass_err, "used_cuda_overlay"):
+                        setattr(pass_err, "used_cuda_overlay", was_cuda)
+                    raise
+
+            report(0.10, f"Starting {engine_label} WYSIWYG Engine on {gpu_label}...")
+            try:
                 try:
-                    if p_fw.stdin:
-                        p_fw.stdin.flush()
-                        p_fw.stdin.close()
-                except Exception:
-                    pass
-                ret = p_fw.wait()
-                if proc_holder["err_thread"]:
-                    proc_holder["err_thread"].join(timeout=4)
-                if ret != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) < 256:
-                    tail = " | ".join(proc_holder["stderr"][-8:])[-450:]
-                    raise RuntimeError(f"FFmpeg cloud burn failed (exit {ret}): {tail}")
+                    fw_stats = _run_flutter_pass(force_disable_cuda_ovl=False)
+                except Exception as first_err:
+                    # NEVER let a CUDA filtergraph quirk degrade Flutter Native Skia to Pillow!
+                    if (
+                        getattr(first_err, "used_cuda_overlay", False)
+                        and not ((is_cancelled and is_cancelled()) or "cancelled" in str(first_err).lower())
+                    ):
+                        print(
+                            f"⚠️ CUDA overlay FFmpeg pass failed ({first_err}); "
+                            f"retrying {engine_label} with standard CPU overlay + {encoder}...",
+                            flush=True,
+                        )
+                        fw_stats = _run_flutter_pass(force_disable_cuda_ovl=True)
+                    else:
+                        raise
 
                 size_bytes = os.path.getsize(output_path)
                 elapsed_sec = round(time.time() - t0, 1)
-                fw_stats["cudaOverlay"] = bool(proc_holder["used_cuda_overlay"])
                 fw_stats["outputResolution"] = f"{width}x{height}"
                 fw_stats["qualityMode"] = quality_mode
                 avg_fps = round(fw_stats.get("framesWritten", 0) / max(0.1, elapsed_sec), 1)
@@ -3457,7 +3642,7 @@ def burn_manifest(
                     f"  ⚡ Cloud Render Stats: {fw_stats.get('frameWidth', width)}x{fw_stats.get('frameHeight', height)} "
                     f"({quality_mode.upper()}) · {fw_stats.get('backend', engine_tag)}"
                     f"{' (' + fw_stats.get('gpuRenderer', '') + ')' if fw_stats.get('gpuRenderer') else ''} · "
-                    f"{encoder}{' + CUDA overlay' if proc_holder['used_cuda_overlay'] else ''} · "
+                    f"{encoder}{' + CUDA overlay' if fw_stats.get('cudaOverlay') else ''} · "
                     f"Skia unique={fw_stats.get('framesRendered', 0)}, "
                     f"cached={fw_stats.get('framesRepeated', 0)}, "
                     f"empty={fw_stats.get('framesEmpty', 0)} · "
@@ -3475,21 +3660,6 @@ def burn_manifest(
                     "elapsedSec": elapsed_sec,
                 }
             except Exception as fw_err:
-                p_fw = proc_holder["proc"]
-                if p_fw is not None:
-                    try:
-                        if p_fw.stdin:
-                            p_fw.stdin.close()
-                    except Exception:
-                        pass
-                    try:
-                        p_fw.terminate()
-                        p_fw.wait(timeout=4)
-                    except Exception:
-                        try:
-                            p_fw.kill()
-                        except Exception:
-                            pass
                 if (is_cancelled and is_cancelled()) or "cancelled" in str(fw_err).lower():
                     raise
                 print(f"⚠️ {engine_label} WYSIWYG renderer fallback ({fw_err}); using Pillow engine...")

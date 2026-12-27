@@ -427,19 +427,26 @@ class CloudDriveQueueWorker:
             # 1. Fetch deduplicated assets into local NVMe/SSD cache
             assets_spec = manifest.get("assets") or {}
             local_assets: Dict[str, str] = {}
+            missing_assets: List[str] = []
             total_assets = max(1, len(assets_spec))
             for idx, (akey, info) in enumerate(assets_spec.items()):
                 if check_cancelled():
                     raise RuntimeError("Job cancelled by user.")
                 cache_name = str(info.get("cacheFileName") or f"{akey}.bin")
+                orig = str(info.get("originalName") or cache_name)
+                expected_size = int(info.get("sizeBytes") or 0)
                 drive_id = str(info.get("driveFileId") or "")
                 local_path = os.path.join(self.local_cache_dir, cache_name)
-                if not os.path.exists(local_path) or os.path.getsize(local_path) == 0:
+                cache_ok = (
+                    os.path.isfile(local_path)
+                    and os.path.getsize(local_path) > 0
+                    and (expected_size <= 0 or os.path.getsize(local_path) == expected_size)
+                )
+                if not cache_ok:
                     if not drive_id:
                         found = self.drive.find_item(cache_name, parent_id=self.cache_id)
                         drive_id = found["id"] if found else ""
                     if drive_id:
-                        orig = str(info.get("originalName") or cache_name)
                         print(f"  ↓ Downloading asset {idx + 1}/{total_assets}: {orig}")
                         update_status(
                             "running",
@@ -447,9 +454,27 @@ class CloudDriveQueueWorker:
                             f"Fetching asset {idx + 1}/{total_assets} ({orig})...",
                             force=True,
                         )
-                        self.drive.download_file(drive_id, local_path)
-                if os.path.exists(local_path):
+                        last_dl_err: Optional[Exception] = None
+                        for attempt in range(3):
+                            try:
+                                self.drive.download_file(drive_id, local_path)
+                                last_dl_err = None
+                                break
+                            except Exception as dl_exc:
+                                last_dl_err = dl_exc
+                                time.sleep(1.5 * (attempt + 1))
+                        if last_dl_err is not None:
+                            print(f"  ❌ Failed downloading asset {akey} ({orig}): {last_dl_err}")
+                if os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
                     local_assets[akey] = local_path
+                else:
+                    missing_assets.append(f"{akey}: {orig} ({cache_name})")
+
+            if missing_assets:
+                raise RuntimeError(
+                    f"Missing {len(missing_assets)}/{len(assets_spec)} project asset(s) from Google Drive cache: "
+                    + ", ".join(missing_assets[:6])
+                )
 
             # 2. Burn video/GIF with GPU FFmpeg + HarfBuzz Sinhala overlays
             local_out = os.path.join(work_out_dir, output_file_name)
@@ -607,10 +632,19 @@ class MountedDriveQueueWorker:
             os.makedirs(os.path.join(self.mydrive_dir, EXPORTS_FOLDER_NAME), exist_ok=True)
 
     def _root_dirs(self) -> List[str]:
+        try:
+            # Nudges Colab's drivefs FUSE cache to see newly created root folders
+            os.listdir(self.mydrive_dir)
+        except OSError:
+            pass
         pattern = os.path.join(self.mydrive_dir, f"{ROOT_FOLDER_NAME}*")
         return sorted(d for d in glob.glob(pattern) if os.path.isdir(d))
 
     def _exports_dirs(self) -> List[str]:
+        try:
+            os.listdir(self.mydrive_dir)
+        except OSError:
+            pass
         pattern = os.path.join(self.mydrive_dir, f"{EXPORTS_FOLDER_NAME}*")
         return sorted(d for d in glob.glob(pattern) if os.path.isdir(d))
 
@@ -654,38 +688,56 @@ class MountedDriveQueueWorker:
         """Returns (root_dir, job_dir, manifest, status_path) for the oldest queued job."""
         candidates: List[Tuple[float, str, str, Dict[str, Any], str]] = []
         for rdir in self._root_dirs():
-            jobs_root = os.path.join(rdir, JOBS_FOLDER_NAME)
-            if not os.path.isdir(jobs_root):
-                continue
             try:
-                entries = os.listdir(jobs_root)
+                r_entries = os.listdir(rdir)
             except OSError:
-                continue
-            for name in entries:
-                jdir = os.path.join(jobs_root, name)
-                if not os.path.isdir(jdir):
-                    continue
-                mpath = os.path.join(jdir, "manifest.json")
-                if not os.path.isfile(mpath):
-                    continue
-                spath = os.path.join(jdir, "status.json")
-                cur_status = "queued"
-                if os.path.isfile(spath):
-                    try:
-                        with open(spath, "r", encoding="utf-8") as sf:
-                            sdata = json.load(sf)
-                        cur_status = str(sdata.get("status") or "queued").lower()
-                    except Exception:
-                        cur_status = "queued"
-                if cur_status not in ("queued", "pending"):
+                r_entries = []
+            jobs_roots = [
+                os.path.join(rdir, en)
+                for en in sorted(r_entries)
+                if en == JOBS_FOLDER_NAME or en.startswith(f"{JOBS_FOLDER_NAME} (")
+            ]
+            if not jobs_roots:
+                default_jr = os.path.join(rdir, JOBS_FOLDER_NAME)
+                if os.path.isdir(default_jr):
+                    jobs_roots = [default_jr]
+            for jobs_root in jobs_roots:
+                if not os.path.isdir(jobs_root):
                     continue
                 try:
-                    with open(mpath, "r", encoding="utf-8") as mf:
-                        manifest = json.load(mf)
-                    created = float(manifest.get("createdAtMs") or os.path.getmtime(mpath))
-                    candidates.append((created, rdir, jdir, manifest, spath))
-                except Exception:
+                    entries = os.listdir(jobs_root)
+                except OSError:
                     continue
+                for name in entries:
+                    jdir = os.path.join(jobs_root, name)
+                    if not os.path.isdir(jdir):
+                        continue
+                    try:
+                        # Force drivefs directory listing inside each job folder
+                        os.listdir(jdir)
+                    except OSError:
+                        pass
+                    mpath = os.path.join(jdir, "manifest.json")
+                    if not os.path.isfile(mpath):
+                        continue
+                    spath = os.path.join(jdir, "status.json")
+                    cur_status = "queued"
+                    if os.path.isfile(spath):
+                        try:
+                            with open(spath, "r", encoding="utf-8") as sf:
+                                sdata = json.load(sf)
+                            cur_status = str(sdata.get("status") or "queued").lower()
+                        except Exception:
+                            cur_status = "queued"
+                    if cur_status not in ("queued", "pending"):
+                        continue
+                    try:
+                        with open(mpath, "r", encoding="utf-8") as mf:
+                            manifest = json.load(mf)
+                        created = float(manifest.get("createdAtMs") or os.path.getmtime(mpath))
+                        candidates.append((created, rdir, jdir, manifest, spath))
+                    except Exception:
+                        continue
         if not candidates:
             return None
         candidates.sort(key=lambda item: item[0])
@@ -697,6 +749,10 @@ class MountedDriveQueueWorker:
         so we overwrite that exact Drive fileId in-place."""
         exp_dirs = self._exports_dirs()
         for ed in exp_dirs:
+            try:
+                os.listdir(ed)
+            except OSError:
+                pass
             cand = os.path.join(ed, output_file_name)
             if os.path.exists(cand):
                 return cand
@@ -704,14 +760,108 @@ class MountedDriveQueueWorker:
         os.makedirs(target_dir, exist_ok=True)
         return os.path.join(target_dir, output_file_name)
 
-    def _find_cached_asset(self, root_dir: str, cache_name: str) -> Optional[str]:
-        # Search matching job's root cache first, then any duplicate root cache
+    @staticmethod
+    def _matches_drive_filename(fname: str, cache_name: str) -> bool:
+        """Matches exact `cache_name` OR Google Drive duplicate suffixes like `<stem> (1)<ext>`."""
+        if fname == cache_name or fname.lower() == cache_name.lower():
+            return True
+        stem, ext = os.path.splitext(cache_name)
+        if not stem:
+            return False
+        fl = fname.lower()
+        sl = stem.lower()
+        el = ext.lower()
+        if fl.startswith(f"{sl} (") and fl.endswith(f"){el}"):
+            mid = fl[len(sl) + 2 : len(fl) - len(el) - 1]
+            if mid.isdigit():
+                return True
+        return False
+
+    def _cache_dirs_for_roots(self, root_dir: str) -> List[str]:
+        """Lists ALL `cache` / `cache (1)` / `cache (2)` folders across ALL
+        `SinhalaStudio_CloudRender*` roots, calling `os.listdir` to invalidate
+        Colab's `drivefs` FUSE negative dentry cache."""
         search_roots = [root_dir] + [r for r in self._root_dirs() if r != root_dir]
+        found_dirs: List[str] = []
+        seen = set()
         for rdir in search_roots:
-            cand = os.path.join(rdir, CACHE_FOLDER_NAME, cache_name)
-            if os.path.isfile(cand) and os.path.getsize(cand) > 0:
-                return cand
-        return None
+            if not os.path.isdir(rdir):
+                continue
+            try:
+                sub_entries = sorted(os.listdir(rdir))
+            except OSError:
+                sub_entries = []
+            # Prioritize exact `cache` first, then `cache (1)`, `cache (2)`, etc.
+            matched_subs = [
+                en for en in sub_entries
+                if en == CACHE_FOLDER_NAME or en.startswith(f"{CACHE_FOLDER_NAME} (")
+            ]
+            if CACHE_FOLDER_NAME not in matched_subs:
+                matched_subs.insert(0, CACHE_FOLDER_NAME)
+            for en in matched_subs:
+                cdir = os.path.join(rdir, en)
+                if cdir in seen or not os.path.isdir(cdir):
+                    continue
+                seen.add(cdir)
+                found_dirs.append(cdir)
+        return found_dirs
+
+    def _find_cached_asset(
+        self,
+        root_dir: str,
+        cache_name: str,
+        expected_size: int = 0,
+        deep_scan: bool = False,
+    ) -> Optional[str]:
+        """Searches ALL `SinhalaStudio_CloudRender*/cache*` folders (and Google Drive
+        duplicate filenames `<stem> (1)<ext>`), refreshing `drivefs` via `os.listdir`."""
+        candidates: List[Tuple[int, int, str]] = []  # (exact_size_match, size_bytes, path)
+        cache_dirs = self._cache_dirs_for_roots(root_dir)
+        for cdir in cache_dirs:
+            try:
+                entries = os.listdir(cdir)
+            except OSError:
+                continue
+            for fname in entries:
+                if not self._matches_drive_filename(fname, cache_name):
+                    continue
+                cand = os.path.join(cdir, fname)
+                try:
+                    if not os.path.isfile(cand):
+                        continue
+                    sz = os.path.getsize(cand)
+                    if sz <= 0:
+                        continue
+                    size_exact = 1 if (expected_size > 0 and sz == expected_size) else 0
+                    candidates.append((size_exact, sz, cand))
+                except OSError:
+                    continue
+
+        if not candidates and deep_scan:
+            search_roots = [root_dir] + [r for r in self._root_dirs() if r != root_dir]
+            for rdir in search_roots:
+                if not os.path.isdir(rdir):
+                    continue
+                base_depth = rdir.rstrip(os.sep).count(os.sep)
+                for cur_dir, dirs, files in os.walk(rdir):
+                    if cur_dir.rstrip(os.sep).count(os.sep) - base_depth >= 3:
+                        dirs[:] = []
+                    for fname in files:
+                        if not self._matches_drive_filename(fname, cache_name):
+                            continue
+                        cand = os.path.join(cur_dir, fname)
+                        try:
+                            sz = os.path.getsize(cand)
+                            if sz > 0:
+                                size_exact = 1 if (expected_size > 0 and sz == expected_size) else 0
+                                candidates.append((size_exact, sz, cand))
+                        except OSError:
+                            continue
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return candidates[0][2]
 
     def _process_job(self, root_dir: str, job_dir: str, manifest: Dict[str, Any], status_path: str) -> None:
         job_id = str(manifest.get("jobId") or os.path.basename(job_dir))
@@ -785,34 +935,118 @@ class MountedDriveQueueWorker:
             update_status("running", 0.04, f"Copying project assets to {self.gpu_label} SSD...", force=True)
             assets_spec = manifest.get("assets") or {}
             local_assets: Dict[str, str] = {}
+            missing_assets: List[str] = []
             total_assets = max(1, len(assets_spec))
+            max_sync_wait_sec = float(os.environ.get("SINHALA_DRIVEFS_ASSET_WAIT_SEC", "90") or 90)
 
             for idx, (akey, info) in enumerate(assets_spec.items()):
                 if check_cancelled():
                     raise RuntimeError("Job cancelled by user.")
                 cache_name = str(info.get("cacheFileName") or f"{akey}.bin")
+                orig = str(info.get("originalName") or cache_name)
+                expected_size = int(info.get("sizeBytes") or 0)
                 local_path = os.path.join(self.local_cache_dir, cache_name)
-                if not os.path.exists(local_path) or os.path.getsize(local_path) == 0:
-                    drive_src = self._find_cached_asset(root_dir, cache_name)
-                    # Wait briefly if Google Drive FUSE is still materializing freshly uploaded file
-                    if not drive_src:
-                        for _ in range(5):
-                            time.sleep(1.5)
-                            drive_src = self._find_cached_asset(root_dir, cache_name)
-                            if drive_src:
+
+                ssd_valid = (
+                    os.path.isfile(local_path)
+                    and os.path.getsize(local_path) > 0
+                    and (expected_size <= 0 or os.path.getsize(local_path) == expected_size)
+                )
+                if ssd_valid:
+                    sz_kb = os.path.getsize(local_path) / 1024.0
+                    print(f"  ✓ SSD cache {idx + 1}/{total_assets}: {orig} ({sz_kb:.1f} KB)")
+                    local_assets[akey] = local_path
+                    continue
+
+                drive_src = self._find_cached_asset(root_dir, cache_name, expected_size=expected_size)
+                # Wait for Google Colab's drivefs FUSE driver to materialize newly uploaded files
+                t_wait_start = time.time()
+                last_wait_log = 0.0
+                last_seen_size = -1
+                stable_polls = 0
+                while True:
+                    if drive_src and os.path.isfile(drive_src):
+                        cur_sz = os.path.getsize(drive_src)
+                        if cur_sz > 0 and (expected_size <= 0 or cur_sz >= expected_size):
+                            break
+                        if cur_sz > 0:
+                            if cur_sz == last_seen_size:
+                                stable_polls += 1
+                            else:
+                                last_seen_size = cur_sz
+                                stable_polls = 0
+                            if stable_polls >= 4:
                                 break
-                    if drive_src:
-                        orig = str(info.get("originalName") or cache_name)
-                        print(f"  ↓ Caching asset {idx + 1}/{total_assets}: {orig}")
+                    waited = time.time() - t_wait_start
+                    if waited >= max_sync_wait_sec:
+                        break
+                    if check_cancelled():
+                        raise RuntimeError("Job cancelled by user.")
+                    if (waited - last_wait_log) >= 6.0:
+                        last_wait_log = waited
+                        print(
+                            f"  ⏳ Waiting for Google Drive to sync asset {idx + 1}/{total_assets}: "
+                            f"{orig} ({cache_name}) [{int(waited)}s]...",
+                            flush=True,
+                        )
                         update_status(
                             "running",
                             0.05 + (idx / total_assets) * 0.12,
-                            f"Loading asset {idx + 1}/{total_assets} ({orig})...",
+                            f"Syncing asset {idx + 1}/{total_assets} from Drive ({orig})...",
                             force=True,
                         )
-                        shutil.copy2(drive_src, local_path)
-                if os.path.exists(local_path):
-                    local_assets[akey] = local_path
+                    time.sleep(2.0)
+                    drive_src = self._find_cached_asset(
+                        root_dir,
+                        cache_name,
+                        expected_size=expected_size,
+                        deep_scan=(waited >= 14.0),
+                    )
+
+                if drive_src and os.path.isfile(drive_src) and os.path.getsize(drive_src) > 0:
+                    src_sz_kb = os.path.getsize(drive_src) / 1024.0
+                    print(f"  ↓ Caching asset {idx + 1}/{total_assets}: {orig} ({src_sz_kb:.1f} KB)")
+                    update_status(
+                        "running",
+                        0.05 + (idx / total_assets) * 0.12,
+                        f"Loading asset {idx + 1}/{total_assets} ({orig})...",
+                        force=True,
+                    )
+                    tmp_local = f"{local_path}.{os.getpid()}.tmp"
+                    try:
+                        shutil.copy2(drive_src, tmp_local)
+                        if os.path.isfile(tmp_local) and os.path.getsize(tmp_local) > 0:
+                            os.replace(tmp_local, local_path)
+                            local_assets[akey] = local_path
+                        else:
+                            missing_assets.append(f"{akey}: {orig} ({cache_name} -> empty copy)")
+                    except Exception as cp_err:
+                        print(f"  ❌ Copy error for {orig}: {cp_err}")
+                        try:
+                            if os.path.exists(tmp_local):
+                                os.remove(tmp_local)
+                        except OSError:
+                            pass
+                        missing_assets.append(f"{akey}: {orig} ({cache_name} -> {cp_err})")
+                else:
+                    print(f"  ❌ MISSING asset {idx + 1}/{total_assets}: {orig} ({cache_name}, expected {expected_size} B)")
+                    missing_assets.append(f"{akey}: {orig} ({cache_name})")
+
+            if missing_assets:
+                searched_info = []
+                for cdir in self._cache_dirs_for_roots(root_dir):
+                    try:
+                        cnt = len(os.listdir(cdir))
+                    except OSError:
+                        cnt = -1
+                    searched_info.append(f"{cdir} ({cnt} files)")
+                diag = (
+                    f"Missing {len(missing_assets)}/{len(assets_spec)} project asset(s) in Google Drive cache "
+                    f"after {int(max_sync_wait_sec)}s: {', '.join(missing_assets[:6])}. "
+                    f"Searched: {'; '.join(searched_info) or 'none'}. "
+                    f"Check that your phone finished uploading all files to the same Google Account and retry."
+                )
+                raise RuntimeError(diag)
 
             local_out = os.path.join(work_out_dir, output_file_name)
             result = burn_manifest(
@@ -996,8 +1230,30 @@ def _ensure_colab_native_skia_ready(
             )
 
         if sys.platform.startswith("linux"):
+            # Ensure Sinhala fonts & EGL libs exist (run apt-get update only if Sinhala font missing)
+            has_sinhala_font = any(
+                os.path.isfile(p)
+                for p in (
+                    "/usr/share/fonts/truetype/noto/NotoSansSinhala-Regular.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSansSinhala-Bold.ttf",
+                    "/usr/share/fonts/truetype/sinhala/lklug.ttf",
+                )
+            )
+            if not has_sinhala_font:
+                subprocess.run(
+                    ["apt-get", "-qq", "update"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
             subprocess.run(
-                ["apt-get", "-qq", "install", "-y", "libfontconfig1", "libfreetype6", "libegl1", "libgles2", "libgl1", "libglvnd0"],
+                [
+                    "apt-get", "-qq", "install", "-y",
+                    "fonts-noto-core", "fonts-lklug-sinhala",
+                    "libfontconfig1", "libfreetype6", "libegl1", "libgles2", "libgl1", "libglvnd0",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            subprocess.run(
+                ["fc-cache", "-f"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
             )
 
@@ -1010,10 +1266,12 @@ def _ensure_colab_native_skia_ready(
         try:
             ff_bin, _ = _burner_mod.ensure_btbn_cuda_ffmpeg(wdir)
             caps = _burner_mod.detect_gpu_capabilities(ff_bin)
+            fb_font = _burner_mod._find_fallback_sinhala_font() or "none"
             print(
                 f"✅ FFmpeg GPU Pipeline: {caps.get('gpuLabel')} · "
                 f"overlay_cuda={'ON (' + str(caps.get('overlayCudaBaseFmt')) + '+' + str(caps.get('overlayCudaOvlFmt')) + ')' if caps.get('hasOverlayCuda') else 'OFF (CPU overlay)'} · "
-                f"scale_cuda={'ON (GPU NV12)' if caps.get('hasScaleCudaRgba') else 'OFF'}"
+                f"direct_cuda={'ON' if (caps.get('hasScaleCudaRgba') or caps.get('hasDirectViaOverlayCuda')) else 'OFF'} · "
+                f"Sinhala Font={os.path.basename(fb_font)}"
             )
         except Exception as ff_exc:
             print(f"⚠️ BtbN CUDA FFmpeg setup note ({ff_exc}); using system ffmpeg.")
