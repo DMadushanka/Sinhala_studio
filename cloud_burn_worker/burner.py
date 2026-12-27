@@ -25,6 +25,7 @@ schema 1:1:
   - Full Color Grading + Audio Studio multi-track mixing
 """
 
+import bisect
 import colorsys
 import json
 import math
@@ -32,6 +33,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -48,10 +50,18 @@ except Exception:
 
 try:
     from flutter_native_renderer import (
+        ensure_nvidia_egl_ready,
         is_flutter_native_renderer_available,
+        probe_gpu_embedder,
         stream_flutter_native_frames,
     )
 except Exception:
+    def ensure_nvidia_egl_ready(*args, **kwargs) -> Dict[str, str]:  # type: ignore
+        return {}
+
+    def probe_gpu_embedder(*args, **kwargs) -> Dict[str, Any]:  # type: ignore
+        return {"available": False, "hwGpu": False}
+
     def is_flutter_native_renderer_available(*args, **kwargs) -> bool:  # type: ignore
         return False
 
@@ -2541,6 +2551,539 @@ def _build_video_transform_filters(
     return vf
 
 
+# ---------------------------------------------------------------------------
+# Mobile-Identical GPU Shader FX (1..25), PingPongPostFx (1..8), Pro Color
+# Grade (16 params + 8 Color Wheels), & Turbo Live Backdrop Evaluator
+# (1:1 Python mirror of Android `OnDeviceVideoBurner.kt` & `NativeTurboLiveEvaluator.kt`)
+# ---------------------------------------------------------------------------
+
+_SHADER_FX_CODE_MAP: Dict[str, int] = {
+    "liquidRipple": 1,
+    "fisheyeBulge": 2,
+    "kaleidoscope": 3,
+    "swirlVortex": 4,
+    "heatHaze": 5,
+    "pixelArt8Bit": 6,
+    "neonEdgeOutline": 7,
+    "crtMonitor": 8,
+    "datamoshSmear": 9,
+    "neonDuotone": 10,
+    "zoomBeatPunch": 11,
+    "handheldShake": 12,
+    "film8mmWeave": 13,
+    "sepiaSilent": 14,
+    "whipPanBlur": 15,
+    "radialSpinBlur": 16,
+    "radialZoomBlur": 17,
+    "mirrorTileRepeat": 18,
+    "polarVortexArt": 19,
+    "hexKaleidoPrism": 20,
+    "mosaicBlurGrid": 21,
+    "gaussianBlurCanvas": 22,
+    "hdrFilmicTone": 23,
+    "smartRelightGlow": 24,
+    "colorPopSubject": 25,
+}
+
+_POST_FX_MODE_MAP: Dict[str, int] = {
+    "bloomHalation": 1,
+    "dreamGlow": 2,
+    "hdrFilmicTone": 2,
+    "anamorphicFlare": 3,
+    "radialZoomBlur": 5,
+    "chromaticPulse": 6,
+    "radialSpinBlur": 7,
+    "gaussianBlurCanvas": 8,
+}
+
+_COLOR_WHEEL_LIFT_GAIN: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {
+    "tealOrange": ((-0.045, 0.015, 0.055), (1.14, 1.02, 0.88)),
+    "kodak2383": ((-0.025, 0.010, 0.032), (1.10, 1.03, 0.91)),
+    "fujiVelvia": ((-0.020, 0.018, 0.038), (1.08, 1.09, 1.04)),
+    "goldenSunset": ((0.032, 0.008, -0.028), (1.16, 1.05, 0.84)),
+    "cyberNeon": ((0.038, -0.025, 0.068), (1.08, 0.96, 1.16)),
+    "bleachBypass": ((-0.035, -0.028, -0.018), (1.06, 1.06, 1.08)),
+    "pastelDream": ((0.042, 0.028, 0.052), (1.06, 1.01, 1.05)),
+    "emeraldShadow": ((-0.035, 0.030, 0.018), (1.05, 1.04, 0.92)),
+}
+
+
+def _resolve_shader_fx_code(effect_type: str, explicit_code: Any = None) -> int:
+    try:
+        if explicit_code is not None and int(explicit_code) > 0:
+            return int(explicit_code)
+    except Exception:
+        pass
+    return _SHADER_FX_CODE_MAP.get((effect_type or "").strip(), 0)
+
+
+def _resolve_post_fx_mode(effect_type: str) -> int:
+    return _POST_FX_MODE_MAP.get((effect_type or "").strip(), 0)
+
+
+def _has_pro_color_grade(grade: Dict[str, Any]) -> bool:
+    if not isinstance(grade, dict) or not grade:
+        return False
+    wheel = str(grade.get("colorWheelPreset") or "none").strip()
+    if wheel and wheel != "none":
+        return True
+    for k, thresh in (
+        ("highlights", 0.01),
+        ("shadows", 0.01),
+        ("sharpen", 0.01),
+        ("grain", 0.01),
+        ("hueShift", 0.25),
+        ("clarity", 0.01),
+        ("vibrance", 0.01),
+        ("skinSmooth", 0.01),
+    ):
+        if abs(float(grade.get(k) or 0.0)) > thresh:
+            return True
+    return False
+
+
+def _compute_backdrop_anim_gl(
+    anim_type: str,
+    t_sec: float,
+    out_w: int,
+    out_h: int,
+    stage_w: float = 300.0,
+    stage_h: float = 533.3333,
+) -> Tuple[float, float, float, float, float, float, float]:
+    """Exact Python mirror of `NativeSceneOverlayRenderer.computeBackdropAnimTransform`."""
+    atype = (anim_type or "none").strip()
+    if not atype or atype == "none":
+        return (1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    t = max(0.0, float(t_sec))
+    p = _clamp(t / 0.65, 0.0, 1.0)
+    ease_cubic = 1.0 - (1.0 - p) ** 3
+    c1 = 1.70158
+    ease_back = 1.0 + (c1 + 1.0) * ((p - 1.0) ** 3) + c1 * ((p - 1.0) ** 2)
+    x = p
+    n1, d1 = 7.5625, 2.75
+    if x < 1.0 / d1:
+        bounce_out = n1 * x * x
+    elif x < 2.0 / d1:
+        x -= 1.5 / d1
+        bounce_out = n1 * x * x + 0.75
+    elif x < 2.5 / d1:
+        x -= 2.25 / d1
+        bounce_out = n1 * x * x + 0.9375
+    else:
+        x -= 2.625 / d1
+        bounce_out = n1 * x * x + 0.984375
+
+    ui_sc = min(out_w / max(100.0, float(stage_w)), out_h / max(100.0, float(stage_h)))
+    sx, sy, dx_px, dy_px, rot, alpha, skew_x = 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0
+
+    if atype == "fadeIn":
+        alpha = ease_cubic
+    elif atype == "popIn":
+        sc = _clamp(0.18 + 0.82 * ease_back, 0.1, 1.35)
+        sx = sy = sc
+        alpha = ease_cubic
+    elif atype == "zoomIn":
+        sc = 0.45 + 0.55 * ease_cubic
+        sx = sy = sc
+        alpha = ease_cubic
+    elif atype == "zoomOut":
+        sc = 1.65 - 0.65 * ease_cubic
+        sx = sy = sc
+        alpha = ease_cubic
+    elif atype == "slideUp":
+        dy_px = out_h * 0.48 * (1.0 - ease_cubic)
+        alpha = ease_cubic
+    elif atype == "slideDown":
+        dy_px = -out_h * 0.48 * (1.0 - ease_cubic)
+        alpha = ease_cubic
+    elif atype == "slideLeft":
+        dx_px = out_w * 0.55 * (1.0 - ease_cubic)
+        alpha = ease_cubic
+    elif atype == "slideRight":
+        dx_px = -out_w * 0.55 * (1.0 - ease_cubic)
+        alpha = ease_cubic
+    elif atype == "bounceDrop":
+        dy_px = -out_h * 0.42 * (1.0 - bounce_out)
+        sx = sy = 0.8 + 0.2 * bounce_out
+        alpha = _clamp(p * 3.0, 0.0, 1.0)
+    elif atype == "rotateIn":
+        sc = _clamp(0.4 + 0.6 * ease_back, 0.1, 1.25)
+        sx = sy = sc
+        rot = (1.0 - ease_back) * -0.95
+        alpha = ease_cubic
+    elif atype == "flip3D":
+        sx = _clamp(0.06 + 0.94 * ease_back, 0.06, 1.15)
+        alpha = ease_cubic
+    elif atype == "floatDrift":
+        dy_px = math.sin(t * 2.4) * 7.5 * ui_sc
+        rot = math.sin(t * 1.6) * 0.045
+    elif atype == "pulseBeat":
+        sc = 1.0 + 0.11 * ((1.0 - ((t * 1.9) % 1.0)) ** 4.0)
+        sx = sy = sc
+    elif atype == "slowSpin":
+        rot = (t * 1.15) % math.tau
+    elif atype == "pendulumSwing":
+        rot = math.sin(t * 2.8) * 0.17
+    elif atype == "jellyWobble":
+        wv = math.sin(t * 6.0)
+        sx = 1.0 + 0.08 * wv
+        sy = 1.0 - 0.08 * wv
+        skew_x = 0.07 * math.cos(t * 6.0)
+    elif atype == "shakeJitter":
+        if math.sin(t * 3.8) > 0.35:
+            dx_px = math.sin(t * 58.0) * 4.5 * ui_sc
+            dy_px = math.cos(t * 51.0) * 3.0 * ui_sc
+            rot = math.sin(t * 43.0) * 0.04
+    elif atype == "glitchFlicker":
+        if math.sin(t * 24.0) > 0.72:
+            dx_px = math.sin(t * 97.0) * 6.5 * ui_sc
+            alpha = 0.65
+    elif atype == "heartbeat":
+        cyc = (t * 1.35) % 1.0
+        if cyc < 0.14:
+            pulse = math.sin((cyc / 0.14) * math.pi)
+        elif 0.20 <= cyc < 0.34:
+            pulse = 0.75 * math.sin(((cyc - 0.20) / 0.14) * math.pi)
+        else:
+            pulse = 0.0
+        sx = sy = 1.0 + 0.12 * pulse
+    elif atype == "kenBurnsZoom":
+        sc = 1.0 + 0.16 * (0.5 - 0.5 * math.cos(t * 0.45))
+        sx = sy = sc
+        dx_px = math.sin(t * 0.35) * out_w * 0.035
+        dy_px = math.cos(t * 0.28) * out_h * 0.025
+    elif atype == "orbitDrift":
+        dx_px = math.cos(t * 2.1) * 8.0 * ui_sc
+        dy_px = math.sin(t * 2.1) * 6.0 * ui_sc
+
+    ndc_dx = (2.0 * dx_px) / float(max(1, out_w))
+    ndc_dy = (-2.0 * dy_px) / float(max(1, out_h))
+    return (float(sx), float(sy), float(ndc_dx), float(ndc_dy), float(-rot), float(_clamp(alpha, 0.0, 1.0)), float(skew_x))
+
+
+class _TurboLiveBgEvaluator:
+    """Exact Python mirror of `NativeTurboLiveEvaluator.kt` for GPU shader/grade/dim tracks."""
+
+    def __init__(self, scene_spec: Dict[str, Any]):
+        self.scalar_tracks: Dict[str, List[Tuple[int, float, str]]] = {}
+        self.cue_tracks: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+        root = scene_spec.get("turboLive") if isinstance(scene_spec, dict) else None
+        if isinstance(root, dict):
+            raw_scalars = root.get("scalarTracks") or {}
+            if isinstance(raw_scalars, dict):
+                for k, arr in raw_scalars.items():
+                    if not isinstance(arr, list):
+                        continue
+                    pts = []
+                    for obj in arr:
+                        if not isinstance(obj, dict):
+                            continue
+                        t = max(0, int(obj.get("t") if "t" in obj else (obj.get("timeMs") or 0)))
+                        v = float(obj.get("v") if "v" in obj else (obj.get("value") or 0.0))
+                        e = str(obj.get("e") if "e" in obj else (obj.get("easing") or "linear"))
+                        pts.append((t, v, e))
+                    if pts:
+                        pts.sort(key=lambda item: item[0])
+                        self.scalar_tracks[str(k)] = pts
+
+            raw_cues = root.get("cueTracks") or {}
+            if isinstance(raw_cues, dict):
+                for k, arr in raw_cues.items():
+                    if not isinstance(arr, list):
+                        continue
+                    cues = []
+                    for obj in arr:
+                        if not isinstance(obj, dict):
+                            continue
+                        t = max(0, int(obj.get("t") if "t" in obj else (obj.get("timeMs") or 0)))
+                        p = obj.get("p") if isinstance(obj.get("p"), dict) else (
+                            obj.get("patch") if isinstance(obj.get("patch"), dict) else None
+                        )
+                        if p:
+                            cues.append((t, dict(p)))
+                    if cues:
+                        cues.sort(key=lambda item: item[0])
+                        self.cue_tracks[str(k)] = cues
+
+        self.has_any = bool(self.scalar_tracks or self.cue_tracks)
+        self.has_dynamic_shader_or_grade = (
+            "effect.type" in self.cue_tracks
+            or "grade.preset" in self.cue_tracks
+            or "bg.photoFx" in self.cue_tracks
+            or any(
+                k.startswith("grade.") or k in ("effect.intensity", "bg.dimOpacity")
+                for k in self.scalar_tracks
+            )
+        )
+        self.has_any_shader_or_postfx_cue = any(
+            _resolve_shader_fx_code(str(p.get("effectType") or ""), p.get("shaderFxCode")) > 0
+            or _resolve_post_fx_mode(str(p.get("effectType") or "")) > 0
+            for _, p in self.cue_tracks.get("effect.type", [])
+        )
+        self.has_any_blended_media_cue = any(
+            k.startswith("media:")
+            and k.endswith(".style")
+            and any(str(p.get("blendMode") or "normal") not in ("", "normal") for _, p in cues)
+            for k, cues in self.cue_tracks.items()
+        )
+
+    def sample_scalar(self, key: str, t_sec: float, base_val: float, lo: float = -1e9, hi: float = 1e9) -> float:
+        pts = self.scalar_tracks.get(key)
+        if not pts:
+            return base_val
+        t_ms = int(round(t_sec * 1000.0))
+        if t_ms < pts[0][0]:
+            raw = base_val
+        elif t_ms == pts[0][0] or len(pts) == 1:
+            raw = pts[0][1]
+        elif t_ms >= pts[-1][0]:
+            raw = pts[-1][1]
+        else:
+            times = [p[0] for p in pts]
+            idx = bisect.bisect_right(times, t_ms)
+            k0 = pts[idx - 1]
+            k1 = pts[idx]
+            if k0[2] == "hold" or k1[0] <= k0[0]:
+                raw = k0[1]
+            else:
+                frac = _clamp((t_ms - k0[0]) / float(k1[0] - k0[0]), 0.0, 1.0)
+                if k0[2] == "easeInOut":
+                    frac = frac * frac * (3.0 - 2.0 * frac)
+                raw = k0[1] + (k1[1] - k0[1]) * frac
+        return _clamp(raw, lo, hi)
+
+    def merged_cue(self, key: str, t_sec: float) -> Tuple[Dict[str, Any], Optional[int]]:
+        cues = self.cue_tracks.get(key)
+        if not cues:
+            return {}, None
+        t_ms = int(round(t_sec * 1000.0))
+        times = [c[0] for c in cues]
+        hi = bisect.bisect_right(times, t_ms)
+        if hi <= 0:
+            return {}, None
+        merged: Dict[str, Any] = {}
+        for i in range(hi):
+            merged.update(cues[i][1])
+        return merged, cues[hi - 1][0]
+
+    def evaluate_grade(self, base: Dict[str, Any], t_sec: float) -> Dict[str, Any]:
+        g = {
+            "brightness": float(base.get("brightness") or 0.0),
+            "contrast": float(base.get("contrast") if base.get("contrast") is not None else 1.0),
+            "saturation": float(base.get("saturation") if base.get("saturation") is not None else 1.0),
+            "warmth": float(base.get("warmth") or 0.0),
+            "fade": float(base.get("fade") or 0.0),
+            "vignette": float(base.get("vignette") or 0.0),
+            "highlights": float(base.get("highlights") or 0.0),
+            "shadows": float(base.get("shadows") or 0.0),
+            "sharpen": float(base.get("sharpen") or 0.0),
+            "grain": float(base.get("grain") or 0.0),
+            "hueShift": float(base.get("hueShift") or 0.0),
+            "tint": float(base.get("tint") or 0.0),
+            "clarity": float(base.get("clarity") or 0.0),
+            "vibrance": float(base.get("vibrance") or 0.0),
+            "skinSmooth": float(base.get("skinSmooth") or 0.0),
+            "colorWheelPreset": str(base.get("colorWheelPreset") or "none"),
+        }
+        if not self.has_dynamic_shader_or_grade:
+            return g
+        m, preset_ms = self.merged_cue("grade.preset", t_sec)
+        for k in g:
+            if k in m and m[k] is not None:
+                g[k] = str(m[k]) if k == "colorWheelPreset" else float(m[k])
+        t_ms = int(round(t_sec * 1000.0))
+        p_ms = preset_ms if preset_ms is not None else -1
+
+        def pick(sk: str, cur: float, lo: float, hi: float) -> float:
+            pts = self.scalar_tracks.get(sk)
+            if not pts:
+                return cur
+            idx = bisect.bisect_right([p[0] for p in pts], t_ms) - 1
+            if idx < 0:
+                return cur
+            if p_ms > pts[idx][0] and idx == len(pts) - 1:
+                return cur
+            return self.sample_scalar(sk, t_sec, cur, lo, hi)
+
+        g["brightness"] = pick("grade.brightness", g["brightness"], -0.5, 0.5)
+        g["contrast"] = pick("grade.contrast", g["contrast"], 0.5, 2.0)
+        g["saturation"] = pick("grade.saturation", g["saturation"], 0.0, 2.2)
+        g["warmth"] = pick("grade.warmth", g["warmth"], -0.6, 0.6)
+        g["fade"] = pick("grade.fade", g["fade"], 0.0, 0.6)
+        g["vignette"] = pick("grade.vignette", g["vignette"], 0.0, 1.0)
+        g["highlights"] = pick("grade.highlights", g["highlights"], -1.0, 1.0)
+        g["shadows"] = pick("grade.shadows", g["shadows"], -1.0, 1.0)
+        g["sharpen"] = pick("grade.sharpen", g["sharpen"], 0.0, 1.0)
+        g["grain"] = pick("grade.grain", g["grain"], 0.0, 1.0)
+        g["hueShift"] = pick("grade.hueShift", g["hueShift"], -1.0, 1.0)
+        g["tint"] = pick("grade.tint", g["tint"], -1.0, 1.0)
+        g["clarity"] = pick("grade.clarity", g["clarity"], -1.0, 1.0)
+        g["vibrance"] = pick("grade.vibrance", g["vibrance"], -1.0, 1.0)
+        g["skinSmooth"] = pick("grade.skinSmooth", g["skinSmooth"], 0.0, 1.0)
+        return g
+
+    def evaluate_effect(
+        self,
+        base_fx_type: str,
+        base_shader_code: int,
+        base_post_mode: int,
+        base_intensity: float,
+        show_effects: bool,
+        t_sec: float,
+    ) -> Tuple[int, int, float]:
+        if not show_effects:
+            return (0, 0, 0.0)
+        if "effect.type" not in self.cue_tracks and "effect.intensity" not in self.scalar_tracks:
+            return (
+                base_shader_code if base_intensity > 0.02 else 0,
+                base_post_mode if base_intensity > 0.02 else 0,
+                base_intensity,
+            )
+        m, _ = self.merged_cue("effect.type", t_sec)
+        fx_type = str(m.get("effectType") or base_fx_type)
+        if "shaderFxCode" in m or "effectType" in m:
+            sh_code = _resolve_shader_fx_code(fx_type, m.get("shaderFxCode"))
+        else:
+            sh_code = base_shader_code
+        p_mode = _resolve_post_fx_mode(fx_type) if "effectType" in m else base_post_mode
+        cue_int = float(m.get("effectIntensity")) if m.get("effectIntensity") is not None else base_intensity
+        intensity = self.sample_scalar("effect.intensity", t_sec, cue_int, 0.0, 1.0)
+        if intensity <= 0.02:
+            return (0, 0, 0.0)
+        return (sh_code, p_mode, intensity)
+
+    def evaluate_dim(self, base_dim: float, t_sec: float) -> float:
+        if "bg.dimOpacity" not in self.scalar_tracks:
+            return base_dim
+        return self.sample_scalar("bg.dimOpacity", t_sec, base_dim, 0.0, 0.85)
+
+    def evaluate_bg_anim(self, base_anim: str, t_sec: float) -> str:
+        if "bg.photoFx" not in self.cue_tracks:
+            return base_anim
+        m, _ = self.merged_cue("bg.photoFx", t_sec)
+        return str(m.get("bgPhotoAnimation") or base_anim)
+
+
+def _write_gpu_fx_frames_bin(
+    out_path: str,
+    total_frames: int,
+    fps: int,
+    width: int,
+    height: int,
+    stage_w: float,
+    stage_h: float,
+    base_fx_type: str,
+    base_shader_code: int,
+    base_post_mode: int,
+    base_fx_intensity: float,
+    show_effects: bool,
+    base_color_grade: Dict[str, Any],
+    base_dim_opacity: float,
+    apply_dim_in_shader: bool,
+    base_bg_anim: str,
+    apply_bg_anim_in_shader: bool,
+    turbo_eval: _TurboLiveBgEvaluator,
+) -> str:
+    """Packs `total_frames * 34` float32 values (136 B/frame) matching C++ `GpuFxFrameParams`."""
+    buf = bytearray(total_frames * 34 * 4)
+    for f in range(total_frames):
+        t_sec = f / float(max(1, fps))
+        sh_code, p_mode, fx_int = turbo_eval.evaluate_effect(
+            base_fx_type, base_shader_code, base_post_mode, base_fx_intensity, show_effects, t_sec
+        )
+        g = turbo_eval.evaluate_grade(base_color_grade, t_sec)
+        dim = _clamp(turbo_eval.evaluate_dim(base_dim_opacity, t_sec), 0.0, 0.85) if apply_dim_in_shader else 0.0
+        wheel_lift, wheel_gain = _COLOR_WHEEL_LIFT_GAIN.get(
+            str(g.get("colorWheelPreset") or "none").strip(),
+            ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
+        )
+        if apply_bg_anim_in_shader:
+            anim_name = turbo_eval.evaluate_bg_anim(base_bg_anim, t_sec)
+            bg_sx, bg_sy, bg_dx, bg_dy, bg_rot, bg_a, bg_skew = _compute_backdrop_anim_gl(
+                anim_name, t_sec, width, height, stage_w, stage_h
+            )
+        else:
+            bg_sx, bg_sy, bg_dx, bg_dy, bg_rot, bg_a, bg_skew = (1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+
+        struct.pack_into(
+            "<34f",
+            buf,
+            f * 136,
+            float(t_sec),
+            float(sh_code),
+            float(fx_int if sh_code > 0 else 0.0),
+            float(p_mode),
+            float(fx_int if p_mode > 0 else 0.0),
+            float(dim),
+            float(g["brightness"]),
+            float(g["contrast"]),
+            float(g["saturation"]),
+            float(g["warmth"]),
+            float(g["fade"]),
+            float(g["vignette"]),
+            float(g["highlights"]),
+            float(g["shadows"]),
+            float(g["clarity"]),
+            float(g["vibrance"]),
+            float(g["sharpen"]),
+            float(g["grain"]),
+            float(g["hueShift"] * math.pi / 180.0),
+            float(g["tint"]),
+            float(g["skinSmooth"]),
+            float(wheel_lift[0]),
+            float(wheel_lift[1]),
+            float(wheel_lift[2]),
+            float(wheel_gain[0]),
+            float(wheel_gain[1]),
+            float(wheel_gain[2]),
+            float(bg_sx),
+            float(bg_sy),
+            float(bg_dx),
+            float(bg_dy),
+            float(bg_rot),
+            float(bg_a),
+            float(bg_skew),
+        )
+    with open(out_path, "wb") as f_out:
+        f_out.write(buf)
+    return out_path
+
+
+def _bake_raw_rgba_slide(
+    src_path: Optional[str],
+    gradient_colors: List[Any],
+    width: int,
+    height: int,
+    out_raw_path: str,
+) -> str:
+    """Writes a cover-cropped `width x height` top-to-bottom raw RGBA slide (no dim baked)."""
+    if src_path and os.path.isfile(src_path):
+        with Image.open(src_path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGBA")
+            sw, sh = im.size
+            scale = max(width / float(max(1, sw)), height / float(max(1, sh)))
+            nw = max(width, int(round(sw * scale)))
+            nh = max(height, int(round(sh * scale)))
+            if (nw, nh) != (sw, sh):
+                im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+            left = max(0, (nw - width) // 2)
+            top = max(0, (nh - height) // 2)
+            im = im.crop((left, top, left + width, top + height))
+            raw = im.tobytes("raw", "RGBA")
+    else:
+        tmp_png = out_raw_path + ".png"
+        _create_gradient_image(width, height, gradient_colors, 0.0, tmp_png)
+        with Image.open(tmp_png) as im:
+            raw = im.convert("RGBA").tobytes("raw", "RGBA")
+        try:
+            os.remove(tmp_png)
+        except OSError:
+            pass
+    with open(out_raw_path, "wb") as f:
+        f.write(raw)
+    return out_raw_path
+
+
 def burn_manifest(
     manifest: Dict[str, Any],
     asset_paths: Dict[str, str],
@@ -2695,20 +3238,76 @@ def burn_manifest(
     )
     use_flutter_engine = flutter_native_ready or flutter_web_ready
 
-    has_custom_bg_photo_fx = (
-        bg_photo_anim not in ("", "none")
-        or bg_photo_fx not in ("", "none")
+    show_effects_layer = bool(scene_spec.get("showEffectsLayer", True))
+    base_fx_type = str(scene_spec.get("effectType") or "none").strip()
+    base_fx_intensity = _clamp(float(scene_spec.get("effectIntensity") if scene_spec.get("effectIntensity") is not None else 0.65), 0.0, 1.0)
+    base_shader_fx_code = _resolve_shader_fx_code(base_fx_type, scene_spec.get("shaderFxCode")) if show_effects_layer else 0
+    base_post_fx_mode = _resolve_post_fx_mode(base_fx_type) if show_effects_layer else 0
+    if base_fx_intensity <= 0.02:
+        base_shader_fx_code = 0
+        base_post_fx_mode = 0
+
+    turbo_bg_eval = _TurboLiveBgEvaluator(scene_spec)
+    has_blended_overlay_media = any(
+        isinstance(m, dict)
+        and bool(m.get("isVisible", True))
+        and str(m.get("mediaType") or "image").lower() != "video"
+        and str(m.get("blendMode") or "normal").strip() not in ("", "normal")
+        for m in (scene_spec.get("overlayMediaItems") or [])
+    ) or turbo_bg_eval.has_any_blended_media_cue
+
+    # Detect Mobile-Parity GPU Shader + PingPongPostFx requirements (all 25 GLSL shaders,
+    # all 8 multi-pass bloom/blur/chromatic Post-FX, and all 16 Pro Color Grade params!)
+    needs_gpu_shader_pass = (
+        base_shader_fx_code > 0
+        or base_post_fx_mode > 0
+        or _has_pro_color_grade(color_grade)
+        or turbo_bg_eval.has_dynamic_shader_or_grade
+    )
+
+    gpu_shader_bin = ""
+    gpu_shader_allow_sw = os.environ.get("SINHALA_ALLOW_SW_GPU_EMBEDDER", "").strip() == "1"
+    if (
+        needs_gpu_shader_pass
+        and sys.platform.startswith("linux")
+        and os.environ.get("SINHALA_DISABLE_GPU_SHADER_PIPE", "").strip() != "1"
+    ):
+        try:
+            gprobe = probe_gpu_embedder()
+            if gprobe.get("available") and (gprobe.get("hwGpu") or gpu_shader_allow_sw):
+                gpu_shader_bin = str(gprobe.get("binPath") or "")
+        except Exception:
+            gpu_shader_bin = ""
+
+    # Photo effects/styles or CapCut BlendMode overlays on Audio+Photo render inside Flutter Skia
+    # so BlendMode & PhotoBackdropFxWrapper composite directly over the real photo.
+    needs_flutter_bg_photo = (
+        bg_photo_fx not in ("", "none")
         or bg_photo_style not in ("", "none")
+        or has_blended_overlay_media
+    )
+
+    use_gpu_shader_pipe = (
+        bool(gpu_shader_bin)
+        and needs_gpu_shader_pass
+        and (has_base_video or bool(pip_items) or (not needs_flutter_bg_photo))
+    )
+
+    has_custom_bg_photo_fx = (
+        needs_flutter_bg_photo
+        or bg_photo_anim not in ("", "none")
         or str(color_grade.get("colorWheelPreset") or "none").strip() not in ("", "none")
         or float(color_grade.get("grain") or 0.0) > 0.02
+        or turbo_bg_eval.has_dynamic_shader_or_grade
     )
-    # Static Audio+Photo projects keep the photo in FFmpeg (3x faster ~13+ FPS!) while
-    # Flutter Skia renders transparent overlays; animated/FX/styled BG photos render inside Skia!
+    # When GPU Shader Pipe is active, it handles BG photos/videos + 25 GLSL shaders + 8 PostFX
+    # + 16-param Color Grade + bgPhotoAnimation on the T4 GPU identically to Mobile!
     render_bg_photos_in_flutter = (
         use_flutter_engine
         and bool(image_paths)
         and not has_base_video
         and not pip_items
+        and (not use_gpu_shader_pipe)
         and has_custom_bg_photo_fx
     )
     render_bg_photos_in_pillow = (
@@ -2721,9 +3320,25 @@ def burn_manifest(
         )
     )
 
+    if use_gpu_shader_pipe:
+        print(
+            f"  🎨 Mobile-Parity GPU Shader Pipe ACTIVE: "
+            f"effect={base_fx_type} (shaderFx={base_shader_fx_code}, postFx={base_post_fx_mode}) · "
+            f"colorWheel={color_grade.get('colorWheelPreset') or 'none'} · "
+            f"turboDynamic={'YES' if turbo_bg_eval.has_dynamic_shader_or_grade else 'NO'}",
+            flush=True,
+        )
+
     work_dir = tempfile.mkdtemp(prefix="ss_cloud_burn_")
     try:
-        def _build_base_graph(skip_video_base: bool, render_bg_in_overlay: bool) -> Tuple[List[str], List[str], List[str], str, List[str]]:
+        def _build_base_graph(
+            skip_video_base: bool,
+            render_bg_in_overlay: bool,
+            skip_color_grade: bool = False,
+            skip_video_dim: bool = False,
+            skip_audio: bool = False,
+            include_video_audio_tracks: bool = False,
+        ) -> Tuple[List[str], List[str], List[str], str, List[str]]:
             ffmpeg_inputs_loc: List[str] = []
             filter_parts_loc: List[str] = []
             audio_labels_loc: List[str] = []
@@ -2946,7 +3561,7 @@ def burn_manifest(
 
                         vol = float(seg.get("volume") if seg.get("volume") is not None else 0.0)
                         muted = bool(seg.get("muteAudio") if seg.get("muteAudio") is not None else seg.get("isMuted", vol <= 0.001))
-                        if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
+                        if (not skip_audio) and (not muted) and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
                             tl_start_ms = int(round(tl_start_s * 1000))
                             a_chain = [
                                 f"atrim=duration={seg_dur * spd:.3f}",
@@ -3011,7 +3626,7 @@ def burn_manifest(
 
                         vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
                         muted = bool(clip.get("muteAudio") if clip.get("muteAudio") is not None else clip.get("isMuted", False))
-                        if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
+                        if (not skip_audio) and (not muted) and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
                             tl_start_ms = int(round(tl_start_s * 1000))
                             a_chain = ["asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
                             if tl_start_ms > 0:
@@ -3035,12 +3650,12 @@ def burn_manifest(
                         width=width,
                         height=height,
                         fit_mode=fit_mode,
-                        dim_opacity=dim_opacity if loop_bg else 0.0,
+                        dim_opacity=0.0 if skip_video_dim else (dim_opacity if loop_bg else 0.0),
                         target_fps=fps,
                     )
                     v_chain.append(f"trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS")
                     filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[vbase]")
-                    if not loop_bg and not audio_path and _has_audio_stream(video_path, ffprobe_bin):
+                    if (not skip_audio) and (not loop_bg) and (not audio_path) and _has_audio_stream(video_path, ffprobe_bin):
                         _append_primary_audio_stream(ii, "amain")
 
                 elif image_paths and not render_bg_in_overlay:
@@ -3081,7 +3696,7 @@ def burn_manifest(
                 # 2. Apply Color Grade to [vbase] -> [vcur]
                 # ----------------------------------------------------------
                 cur_v_loc = "vbase"
-                if grade_filters_loc and not render_bg_in_overlay:
+                if grade_filters_loc and (not render_bg_in_overlay) and (not skip_color_grade):
                     filter_parts_loc.append(f"[{cur_v_loc}]{','.join(grade_filters_loc)}[vgraded]")
                     cur_v_loc = "vgraded"
 
@@ -3153,7 +3768,7 @@ def burn_manifest(
 
                     vol = float(pip.get("volume") if pip.get("volume") is not None else 0.0)
                     muted = bool(pip.get("isMuted", vol <= 0.001))
-                    if not muted and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
+                    if (not skip_audio) and (not muted) and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
                         delay_ms = max(0, int(round(start_s * 1000)))
                         a_chain = [
                             f"atrim=duration={max(0.1, (end_s - start_s) * spd):.3f}",
@@ -3167,14 +3782,102 @@ def burn_manifest(
                         filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
                         audio_labels_loc.append(f"[{albl}]")
 
+            # When base video decoding runs in a separate GPU-shader stage (`skip_video_base=True`
+            # with `include_video_audio_tracks=True`), still attach audio streams from video/PIP sources!
+            if skip_video_base and include_video_audio_tracks and (not skip_audio):
+                if valid_bg_segs:
+                    for idx_s, seg in enumerate(valid_bg_segs):
+                        p = asset_paths[str(seg["assetKey"])]
+                        vol = float(seg.get("volume") if seg.get("volume") is not None else 0.0)
+                        muted = bool(seg.get("muteAudio") if seg.get("muteAudio") is not None else seg.get("isMuted", vol <= 0.001))
+                        if muted or vol <= 0.01 or not _has_audio_stream(p, ffprobe_bin):
+                            continue
+                        trim_s = max(0.0, _seconds_from_spec(seg, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                        trim_e = _seconds_from_spec(seg, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                        tl_start_s = max(0.0, _seconds_from_spec(seg, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
+                        spd = _clamp(float(seg.get("speed") or 1.0), 0.25, 4.0)
+                        loop_v = bool(seg.get("loop") if seg.get("loop") is not None else seg.get("loopVideo", True))
+                        seg_dur = max(0.2, (trim_e - trim_s) / spd) if trim_e > trim_s else duration_sec / max(1, len(valid_bg_segs))
+                        if len(valid_bg_segs) == 1 and loop_v:
+                            seg_dur = duration_sec
+                        in_args = (["-stream_loop", "-1"] if loop_v else [])
+                        if trim_s > 0.01:
+                            in_args.extend(["-ss", f"{trim_s:.3f}"])
+                        if trim_e > trim_s and not loop_v:
+                            in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
+                        in_args.extend(["-i", p])
+                        ii = add_in(in_args)
+                        tl_start_ms = int(round(tl_start_s * 1000))
+                        a_chain = [f"atrim=duration={seg_dur * spd:.3f}", "asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}", "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"]
+                        if tl_start_ms > 0:
+                            a_chain.append(f"adelay={tl_start_ms}:all=1")
+                        a_lbl = f"bga{idx_s}"
+                        filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{a_lbl}]")
+                        audio_labels_loc.append(f"[{a_lbl}]")
+                elif valid_tl_clips:
+                    for idx_c, clip in enumerate(valid_tl_clips):
+                        p = asset_paths[str(clip["assetKey"])]
+                        vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
+                        muted = bool(clip.get("muteAudio") if clip.get("muteAudio") is not None else clip.get("isMuted", False))
+                        if muted or vol <= 0.01 or not _has_audio_stream(p, ffprobe_bin):
+                            continue
+                        trim_s = max(0.0, _seconds_from_spec(clip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                        trim_e = _seconds_from_spec(clip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                        tl_start_s = max(0.0, _seconds_from_spec(clip, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
+                        spd = _clamp(float(clip.get("speed") or 1.0), 0.25, 4.0)
+                        in_args = []
+                        if trim_s > 0.01:
+                            in_args.extend(["-ss", f"{trim_s:.3f}"])
+                        if trim_e > trim_s:
+                            in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
+                        in_args.extend(["-i", p])
+                        ii = add_in(in_args)
+                        tl_start_ms = int(round(tl_start_s * 1000))
+                        a_chain = ["asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}", "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"]
+                        if tl_start_ms > 0:
+                            a_chain.append(f"adelay={tl_start_ms}:all=1")
+                        a_lbl = f"tla{idx_c}"
+                        filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{a_lbl}]")
+                        audio_labels_loc.append(f"[{a_lbl}]")
+                elif video_path and os.path.exists(video_path) and mode == "video" and (not audio_path) and _has_audio_stream(video_path, ffprobe_bin):
+                    ii = add_in(["-i", video_path])
+                    _append_primary_audio_stream(ii, "amain")
+
+                for idx_p, pip in enumerate(pip_items):
+                    p = asset_paths[str(pip["assetKey"])]
+                    vol = float(pip.get("volume") if pip.get("volume") is not None else 0.0)
+                    muted = bool(pip.get("isMuted", vol <= 0.001))
+                    if muted or vol <= 0.01 or not _has_audio_stream(p, ffprobe_bin):
+                        continue
+                    trim_s = max(0.0, _seconds_from_spec(pip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                    trim_e = _seconds_from_spec(pip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                    spd = _clamp(float(pip.get("speed") or 1.0), 0.25, 4.0)
+                    loop_p = bool(pip.get("isLooping") if pip.get("isLooping") is not None else pip.get("loopVideo", True))
+                    start_s = 0.0 if bool(pip.get("isVisibleAlways", True)) else max(0.0, float(pip.get("startSeconds") or 0.0))
+                    end_s = duration_sec if bool(pip.get("isVisibleAlways", True)) else max(start_s + 0.1, float(pip.get("endSeconds") or duration_sec))
+                    in_args = (["-stream_loop", "-1"] if loop_p else [])
+                    if trim_s > 0.01:
+                        in_args.extend(["-ss", f"{trim_s:.3f}"])
+                    if trim_e > trim_s and not loop_p:
+                        in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
+                    in_args.extend(["-i", p])
+                    ii = add_in(in_args)
+                    delay_ms = max(0, int(round(start_s * 1000)))
+                    a_chain = [f"atrim=duration={max(0.1, (end_s - start_s) * spd):.3f}", "asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}", "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"]
+                    if delay_ms > 0:
+                        a_chain.append(f"adelay={delay_ms}:all=1")
+                    albl = f"pipa{idx_p}"
+                    filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
+                    audio_labels_loc.append(f"[{albl}]")
+
             # --------------------------------------------------------------
             # 4. Primary Audio (with full Split/Delete/Trim/FX!) & Audio Studio Extra Tracks
             # --------------------------------------------------------------
-            if audio_path and os.path.exists(audio_path):
+            if (not skip_audio) and audio_path and os.path.exists(audio_path):
                 ii = add_in(["-i", audio_path])
                 _append_primary_audio_stream(ii, "aprim")
 
-            for idx_ac, aclip in enumerate(audio_mix_spec.get("clips") or []):
+            for idx_ac, aclip in enumerate([] if skip_audio else (audio_mix_spec.get("clips") or [])):
                 if not isinstance(aclip, dict) or not bool(aclip.get("isVisible", True)):
                     continue
                 fx = aclip.get("fx") if isinstance(aclip.get("fx"), dict) else {}
@@ -3332,7 +4035,9 @@ def burn_manifest(
             return cmd_loc
 
         def _has_scene_overlay_content() -> bool:
-            if render_bg_photos_in_flutter:
+            if render_bg_photos_in_flutter or use_gpu_shader_pipe:
+                return True
+            if turbo_bg_eval.has_any:
                 return True
             if scene_spec.get("showEffectsLayer", True) and str(scene_spec.get("effectType") or "none").strip() not in ("", "none"):
                 return True
@@ -3386,52 +4091,228 @@ def burn_manifest(
                 work_dir=work_dir,
             )
 
-            ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
-                skip_video_base=render_bg_photos_in_flutter,
-                render_bg_in_overlay=render_bg_photos_in_flutter,
-            )
-            pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
+            # Prepare optional Mobile-Parity GPU Shader + PingPongPostFx assets
+            gpu_fx_frames_bin = ""
+            gpu_bg_slides_txt = ""
+            gpu_bg_dec_cmd_base: Optional[List[str]] = None
+            total_frames_expected = max(1, int(math.ceil(duration_sec * fps)))
+
+            if use_gpu_shader_pipe:
+                stage_w_fx = float(scene_spec.get("stageWidth") or 300.0)
+                stage_h_fx = float(scene_spec.get("stageHeight") or (stage_w_fx * height / max(1, width)))
+                apply_dim_in_gl = (not valid_bg_segs) and (
+                    (not has_base_video) or mode == "audio_video_bg" or turbo_bg_eval.has_dynamic_shader_or_grade
+                )
+                apply_anim_in_gl = (not has_base_video) and (not pip_items) and bool(image_paths)
+                gpu_fx_frames_bin = _write_gpu_fx_frames_bin(
+                    out_path=os.path.join(work_dir, "gpu_fx_frames.bin"),
+                    total_frames=total_frames_expected,
+                    fps=fps,
+                    width=width,
+                    height=height,
+                    stage_w=stage_w_fx,
+                    stage_h=stage_h_fx,
+                    base_fx_type=base_fx_type,
+                    base_shader_code=base_shader_fx_code,
+                    base_post_mode=base_post_fx_mode,
+                    base_fx_intensity=base_fx_intensity,
+                    show_effects=show_effects_layer,
+                    base_color_grade=color_grade,
+                    base_dim_opacity=dim_opacity,
+                    apply_dim_in_shader=apply_dim_in_gl,
+                    base_bg_anim=bg_photo_anim,
+                    apply_bg_anim_in_shader=apply_anim_in_gl,
+                    turbo_eval=turbo_bg_eval,
+                )
+                if (not has_base_video) and (not pip_items):
+                    slide_sources: List[Optional[str]] = list(image_paths) if image_paths else [None]
+                    slide_raw_paths: List[str] = []
+                    for s_idx, s_src in enumerate(slide_sources):
+                        s_raw = os.path.join(work_dir, f"gpu_slide_{s_idx}.rgba")
+                        _bake_raw_rgba_slide(
+                            src_path=s_src,
+                            gradient_colors=list(manifest.get("gradientColors") or []),
+                            width=width,
+                            height=height,
+                            out_raw_path=s_raw,
+                        )
+                        slide_raw_paths.append(s_raw)
+                    gpu_bg_slides_txt = os.path.join(work_dir, "gpu_slides.txt")
+                    with open(gpu_bg_slides_txt, "w", encoding="utf-8") as sf:
+                        sf.write("\n".join(slide_raw_paths) + "\n")
+                else:
+                    dec_in, dec_fp, _, dec_cur_v, _ = _build_base_graph(
+                        skip_video_base=False,
+                        render_bg_in_overlay=False,
+                        skip_color_grade=True,
+                        skip_video_dim=apply_dim_in_gl,
+                        skip_audio=True,
+                    )
+                    gpu_bg_dec_cmd_base = [
+                        ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
+                        *dec_in,
+                        "-filter_complex", ";".join(dec_fp),
+                        "-map", f"[{dec_cur_v}]",
+                        "-f", "rawvideo", "-pix_fmt", "rgba",
+                        "-r", str(fps), "-t", f"{duration_sec:.3f}",
+                    ]
+
+            if use_gpu_shader_pipe:
+                # Stage-3 encoder reads GPU-shaded background from FIFO (input 0) + audio inputs + Skia pipe
+                ff_in_audio, f_parts_audio, a_labels, _, _ = _build_base_graph(
+                    skip_video_base=True,
+                    render_bg_in_overlay=False,
+                    include_video_audio_tracks=True,
+                )
+                # Shift audio input indices by +1 because FIFO background will be input 0!
+                ff_in = list(ff_in_audio)
+                f_parts = [
+                    re.sub(r"\[(\d+):([av])\]", lambda m: f"[{int(m.group(1)) + 1}:{m.group(2)}]", fp_s)
+                    for fp_s in f_parts_audio
+                ]
+                cur_v_base = "0:v"
+                pipe_input_idx = sum(1 for tok in ff_in if tok == "-i") + 1
+            else:
+                ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
+                    skip_video_base=render_bg_photos_in_flutter,
+                    render_bg_in_overlay=render_bg_photos_in_flutter,
+                )
+                pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
+
+            pass_seq = [0]
 
             def _run_flutter_pass(force_disable_cuda_ovl: bool) -> Dict[str, Any]:
+                pass_seq[0] += 1
+                this_pass_id = pass_seq[0]
                 proc_holder: Dict[str, Any] = {
                     "proc": None,
+                    "shader_proc": None,
+                    "dec_proc": None,
+                    "fifos": [],
                     "err_thread": None,
+                    "shader_err_thread": None,
                     "stderr": [],
+                    "shader_stderr": [],
                     "broken": False,
                     "used_cuda_overlay": False,
                 }
                 last_rep_holder = {"t": 0.0, "log_t": 0.0}
 
                 def _cleanup_ff_proc() -> None:
-                    p_prev = proc_holder["proc"]
-                    if p_prev is not None:
-                        try:
-                            if p_prev.stdin:
-                                p_prev.stdin.close()
-                        except Exception:
-                            pass
-                        try:
-                            p_prev.terminate()
-                            p_prev.wait(timeout=4)
-                        except Exception:
+                    for key in ("proc", "shader_proc", "dec_proc"):
+                        p_prev = proc_holder.get(key)
+                        if p_prev is not None:
                             try:
-                                p_prev.kill()
+                                if p_prev.stdin:
+                                    p_prev.stdin.close()
                             except Exception:
                                 pass
-                    proc_holder["proc"] = None
+                            try:
+                                p_prev.terminate()
+                                p_prev.wait(timeout=4)
+                            except Exception:
+                                try:
+                                    p_prev.kill()
+                                except Exception:
+                                    pass
+                        proc_holder[key] = None
+                    for fp_rm in proc_holder.get("fifos") or []:
+                        try:
+                            if os.path.exists(fp_rm):
+                                os.unlink(fp_rm)
+                        except OSError:
+                            pass
+                    proc_holder["fifos"] = []
                     proc_holder["err_thread"] = None
+                    proc_holder["shader_err_thread"] = None
                     proc_holder["stderr"] = []
+                    proc_holder["shader_stderr"] = []
                     proc_holder["broken"] = False
 
                 def _on_flutter_frame(fidx: int, fw: int, fh: int, raw_bytes: bytes) -> None:
                     if proc_holder["proc"] is None:
-                        ff_in_full = list(ff_in) + [
-                            "-f", "rawvideo",
-                            "-pix_fmt", "rgba",
-                            "-s", f"{fw}x{fh}",
-                            "-r", str(fps),
-                            "-i", "pipe:0",
-                        ]
+                        if use_gpu_shader_pipe:
+                            bg_out_fifo = os.path.join(work_dir, f"gpu_bg_out_{this_pass_id}.rgba")
+                            os.mkfifo(bg_out_fifo)
+                            proc_holder["fifos"].append(bg_out_fifo)
+
+                            shader_env = dict(os.environ)
+                            shader_env.update(ensure_nvidia_egl_ready())
+                            sh_dir = os.path.dirname(os.path.abspath(gpu_shader_bin))
+                            prev_ld = shader_env.get("LD_LIBRARY_PATH", "")
+                            shader_env["LD_LIBRARY_PATH"] = f"{sh_dir}:{prev_ld}" if prev_ld else sh_dir
+
+                            shader_cmd = [
+                                gpu_shader_bin,
+                                "--gpu-shader-pipe",
+                                f"--width={width}",
+                                f"--height={height}",
+                                f"--total-frames={total_frames_expected}",
+                                f"--fx-frames={gpu_fx_frames_bin}",
+                                f"--out-path={bg_out_fifo}",
+                            ]
+                            if gpu_shader_allow_sw:
+                                shader_cmd.append("--allow-sw-gpu")
+
+                            if gpu_bg_slides_txt:
+                                shader_cmd.append(f"--bg-slides={gpu_bg_slides_txt}")
+                            elif gpu_bg_dec_cmd_base is not None:
+                                bg_in_fifo = os.path.join(work_dir, f"gpu_bg_in_{this_pass_id}.rgba")
+                                os.mkfifo(bg_in_fifo)
+                                proc_holder["fifos"].append(bg_in_fifo)
+                                shader_cmd.append(f"--in-path={bg_in_fifo}")
+                                p_dec = subprocess.Popen(
+                                    [*gpu_bg_dec_cmd_base, bg_in_fifo],
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                )
+                                proc_holder["dec_proc"] = p_dec
+
+                            p_sh = subprocess.Popen(
+                                shader_cmd,
+                                env=shader_env,
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE,
+                            )
+                            proc_holder["shader_proc"] = p_sh
+
+                            def _drain_sh() -> None:
+                                if not p_sh.stderr:
+                                    return
+                                for raw in p_sh.stderr:
+                                    line = raw.decode("utf-8", errors="ignore").strip()
+                                    if line:
+                                        proc_holder["shader_stderr"].append(line)
+                                        if len(proc_holder["shader_stderr"]) > 30:
+                                            proc_holder["shader_stderr"].pop(0)
+
+                            sht = threading.Thread(target=_drain_sh, daemon=True)
+                            sht.start()
+                            proc_holder["shader_err_thread"] = sht
+
+                            ff_in_full = [
+                                "-f", "rawvideo",
+                                "-pix_fmt", "rgba",
+                                "-s", f"{width}x{height}",
+                                "-r", str(fps),
+                                "-i", bg_out_fifo,
+                                *ff_in,
+                                "-f", "rawvideo",
+                                "-pix_fmt", "rgba",
+                                "-s", f"{fw}x{fh}",
+                                "-r", str(fps),
+                                "-i", "pipe:0",
+                            ]
+                        else:
+                            ff_in_full = list(ff_in) + [
+                                "-f", "rawvideo",
+                                "-pix_fmt", "rgba",
+                                "-s", f"{fw}x{fh}",
+                                "-r", str(fps),
+                                "-i", "pipe:0",
+                            ]
                         f_parts_full = list(f_parts)
                         allow_cuda_ovl = not force_disable_cuda_ovl
                         use_cuda_scale_direct = (
@@ -3480,16 +4361,16 @@ def burn_manifest(
                         elif use_cuda_ovl:
                             base_cu_fmt = str(gpu_caps.get("overlayCudaBaseFmt") or "nv12")
                             ovl_cu_fmt = str(gpu_caps.get("overlayCudaOvlFmt") or "rgba")
-                            f_parts_full.append(f"[{cur_v_base}]format={base_cu_fmt},hwupload_cuda[vbase_cu]")
-                            f_parts_full.append(f"[{pipe_input_idx}:v]format={ovl_cu_fmt},hwupload_cuda[vovl_cu]")
+                            f_parts_full.append(f"[{cur_v_base}]setsar=1,format={base_cu_fmt},hwupload_cuda[vbase_cu]")
+                            f_parts_full.append(f"[{pipe_input_idx}:v]setsar=1,format={ovl_cu_fmt},hwupload_cuda[vovl_cu]")
                             f_parts_full.append("[vbase_cu][vovl_cu]overlay_cuda=0:0:shortest=1[vfinal]")
                             proc_holder["used_cuda_overlay"] = True
                         else:
                             if (fw, fh) != (width, height):
                                 f_parts_full.append(f"[{pipe_input_idx}:v]scale={width}:{height}:flags=lanczos[vovl]")
-                                f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1:format=yuv420:eval=init[vfinal]")
+                                f_parts_full.append(f"[{cur_v_base}][vovl]overlay=0:0:shortest=1:format=yuv420:eval=init,setsar=1[vfinal]")
                             else:
-                                f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1:format=yuv420:eval=init[vfinal]")
+                                f_parts_full.append(f"[{cur_v_base}][{pipe_input_idx}:v]overlay=0:0:shortest=1:format=yuv420:eval=init,setsar=1[vfinal]")
 
                         cmd_fw = _finalize_ffmpeg_cmd(
                             ff_in_full,
@@ -3598,13 +4479,46 @@ def burn_manifest(
                     ret = p_fw.wait()
                     if proc_holder["err_thread"]:
                         proc_holder["err_thread"].join(timeout=4)
+                    p_sh = proc_holder.get("shader_proc")
+                    if p_sh is not None:
+                        try:
+                            p_sh.wait(timeout=8)
+                        except Exception:
+                            try:
+                                p_sh.terminate()
+                            except Exception:
+                                pass
+                    if proc_holder.get("shader_err_thread"):
+                        proc_holder["shader_err_thread"].join(timeout=3)
+                    p_dec = proc_holder.get("dec_proc")
+                    if p_dec is not None:
+                        try:
+                            p_dec.wait(timeout=5)
+                        except Exception:
+                            try:
+                                p_dec.terminate()
+                            except Exception:
+                                pass
+                    for fp_rm in proc_holder.get("fifos") or []:
+                        try:
+                            if os.path.exists(fp_rm):
+                                os.unlink(fp_rm)
+                        except OSError:
+                            pass
+                    proc_holder["fifos"] = []
+
                     if ret != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) < 256:
                         tail = " | ".join(proc_holder["stderr"][-8:])[-450:]
-                        err = RuntimeError(f"FFmpeg cloud burn failed (exit {ret}): {tail}")
+                        sh_tail = " | ".join(proc_holder["shader_stderr"][-4:])[-200:]
+                        err = RuntimeError(
+                            f"FFmpeg cloud burn failed (exit {ret}): {tail}"
+                            + (f" [GPUShader: {sh_tail}]" if sh_tail else "")
+                        )
                         setattr(err, "used_cuda_overlay", bool(proc_holder["used_cuda_overlay"]))
                         raise err
 
                     fw_stats["cudaOverlay"] = bool(proc_holder["used_cuda_overlay"])
+                    fw_stats["gpuShaderPipe"] = bool(use_gpu_shader_pipe)
                     return fw_stats
                 except Exception as pass_err:
                     was_cuda = bool(proc_holder["used_cuda_overlay"])

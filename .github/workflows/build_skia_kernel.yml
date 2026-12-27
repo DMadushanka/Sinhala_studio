@@ -288,6 +288,146 @@ jobs:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
 
+          # 5C. Mobile-Parity GPU Shader Pipe (25 GLSL Shaders + 8 PingPongPostFx + 16-param Grade + Upright Orientation + Straight Alpha!)
+          python3 - <<PY
+          import os, shutil, subprocess, sys, tempfile
+          from PIL import Image
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "cloud_burn_worker"))
+          import burner, flutter_native_renderer as fnr
+
+          os.environ["SINHALA_GPU_EMBEDDER_BIN"] = "/tmp/embedder_sdk/sinhala_gpu_embedder"
+          os.environ["SINHALA_ALLOW_SW_GPU_EMBEDDER"] = "1"
+
+          tmp = tempfile.mkdtemp(prefix="ci_gpu_shader_pipe_")
+          tmp_dill_link = os.path.join(os.environ["GITHUB_WORKSPACE"], "cloud_burn_worker", "cloud_renderer.dill")
+          shutil.copy2("/tmp/cloud_renderer.dill", tmp_dill_link)
+          try:
+              w, h = 320, 480
+              # Build upright test image: top half bright RED, bottom half bright BLUE, center bright WHITE square
+              im = Image.new("RGBA", (w, h), (20, 20, 240, 255))
+              px = im.load()
+              for y in range(h // 2):
+                  for x in range(w):
+                      px[x, y] = (240, 20, 20, 255)
+              for y in range(h // 2 - 20, h // 2 + 20):
+                  for x in range(w // 2 - 20, w // 2 + 20):
+                      px[x, y] = (255, 255, 255, 255)
+              slide_raw = os.path.join(tmp, "slide.rgba")
+              with open(slide_raw, "wb") as f:
+                  f.write(im.tobytes("raw", "RGBA"))
+              slides_txt = os.path.join(tmp, "slides.txt")
+              with open(slides_txt, "w", encoding="utf-8") as f:
+                  f.write(slide_raw + "\n")
+
+              def run_shader_case(fx_type, sh_code, post_mode, grade=None):
+                  fx_bin = os.path.join(tmp, f"fx_{fx_type}.bin")
+                  out_raw = os.path.join(tmp, f"out_{fx_type}.rgba")
+                  burner._write_gpu_fx_frames_bin(
+                      out_path=fx_bin, total_frames=2, fps=24, width=w, height=h,
+                      stage_w=300.0, stage_h=450.0,
+                      base_fx_type=fx_type, base_shader_code=sh_code, base_post_mode=post_mode,
+                      base_fx_intensity=0.85, show_effects=True,
+                      base_color_grade=grade or {}, base_dim_opacity=0.0,
+                      apply_dim_in_shader=True, base_bg_anim="none", apply_bg_anim_in_shader=False,
+                      turbo_eval=burner._TurboLiveBgEvaluator({}),
+                  )
+                  env = dict(os.environ)
+                  env["LD_LIBRARY_PATH"] = "/tmp/embedder_sdk:" + env.get("LD_LIBRARY_PATH", "")
+                  subprocess.run([
+                      "/tmp/embedder_sdk/sinhala_gpu_embedder", "--gpu-shader-pipe", "--allow-sw-gpu",
+                      f"--width={w}", f"--height={h}", "--total-frames=2",
+                      f"--fx-frames={fx_bin}", f"--bg-slides={slides_txt}", f"--out-path={out_raw}",
+                  ], env=env, check=True)
+                  data = open(out_raw, "rb").read()
+                  assert len(data) == w * h * 4 * 2, len(data)
+                  return Image.frombytes("RGBA", (w, h), data[: w * h * 4])
+
+              # 1. Identity orientation check (TOP=RED, BOTTOM=BLUE — proves zero vertical flip!)
+              img_id = run_shader_case("none", 0, 0)
+              top_px = img_id.getpixel((w // 2, 20))
+              bot_px = img_id.getpixel((w // 2, h - 20))
+              print("GPU Pipe Identity pixels: top=", top_px, "bot=", bot_px)
+              assert top_px[0] > 220 and top_px[2] < 40, f"Top should be RED, got {top_px}"
+              assert bot_px[2] > 220 and bot_px[0] < 40, f"Bottom should be BLUE, got {bot_px}"
+
+              # 2. Sepia shader (uShaderFx=14)
+              img_sep = run_shader_case("sepiaSilent", 14, 0)
+              sep_bot = img_sep.getpixel((w // 2, h - 20))
+              print("GPU Pipe Sepia bottom pixel:", sep_bot)
+              assert sep_bot[0] > sep_bot[2] and sep_bot[2] < 160, f"Sepia failed: {sep_bot}"
+
+              # 3. BloomHalation PingPongPostFx (mode=1) — bright center blooms warm glow onto neighbor blue pixel!
+              img_bloom = run_shader_case("bloomHalation", 0, 1)
+              near_blue = img_bloom.getpixel((w // 2, h // 2 + 28))
+              print("GPU Pipe BloomHalation near-center pixel:", near_blue)
+              assert near_blue[0] > 40, f"Expected warm halation bloom red bleed > 40, got {near_blue}"
+
+              # 4. Kaleidoscope warp (uShaderFx=3) + TealOrange ColorWheel + Vignette
+              img_kal = run_shader_case("kaleidoscope", 3, 0, {"colorWheelPreset": "tealOrange", "vignette": 0.65})
+              corner_px = img_kal.getpixel((4, 4))
+              assert corner_px[0] < 180, f"Expected vignette darkening in corner, got {corner_px}"
+
+              # 5. Full burn_manifest() E2E with bloomHalation + loveEffect straight-alpha + GPU Shader Pipe!
+              bg_png = os.path.join(tmp, "bg.png")
+              im.convert("RGB").save(bg_png)
+              out_mp4 = os.path.join(tmp, "fx_e2e.mp4")
+              manifest_fx = {
+                  "format": "mp4", "mode": "audio_visuals", "width": 320, "height": 480,
+                  "targetFps": 10, "qualityMode": "balanced", "durationMs": 500,
+                  "imageAssetKeys": ["img0"], "dimOpacity": 0.15,
+                  "colorGrade": {"colorWheelPreset": "tealOrange", "vignette": 0.35},
+                  "sceneSpec": {
+                      "stageWidth": 300.0, "stageHeight": 450.0,
+                      "showEffectsLayer": True, "effectType": "bloomHalation", "effectIntensity": 0.80,
+                      "showCaptionsLayer": True, "captionRelativeX": 0.5, "captionRelativeY": 0.80,
+                      "captionStyle": {
+                          "fontFamily": "Noto Sans Sinhala", "fontSize": 28.0,
+                          "textColorArgb": 0xFFFBE35F, "strokeColorArgb": 0xFF000000, "strokeWidth": 2.0,
+                          "animationType": "none", "animationPattern": "bySentence",
+                      },
+                      "segments": [{"id": 1, "start": 0.0, "end": 0.5, "text": "FX PARITY"}],
+                  },
+              }
+              # Force worker_dir to /tmp/embedder_sdk for CI test
+              fnr._GPU_EMBEDDER_PROBE_CACHE.clear()
+              res = burner.burn_manifest(manifest_fx, {"img0": bg_png}, out_mp4)
+              print("E2E GPU SHADER PIPE BURN RESULT:", res)
+              assert res["renderStats"].get("gpuShaderPipe") is True, res
+              assert os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 2000
+
+              # 6. Verify straight RGBA (NOT premultiplied!) on semi-transparent effect pixel!
+              frames_sa = {}
+              fnr.stream_flutter_native_frames(
+                  manifest={
+                      "width": 320, "height": 480, "webRenderWidth": 320, "webRenderFps": 10,
+                      "durationMs": 200, "renderBgPhotosInFlutter": False,
+                      "sceneSpec": {
+                          "stageWidth": 300.0, "stageHeight": 450.0,
+                          "showEffectsLayer": True, "effectType": "loveEffect", "effectIntensity": 0.90,
+                          "showCaptionsLayer": False,
+                      },
+                  },
+                  asset_paths={},
+                  on_frame=lambda idx, fw, fh, data: frames_sa.__setitem__(idx, (fw, fh, bytes(data))),
+                  worker_dir="/tmp/embedder_sdk",
+                  num_workers=1,
+                  fallback_font_path="/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+              )
+              _, _, raw_sa = frames_sa[0]
+              straight_hits = 0
+              for i in range(0, len(raw_sa), 4):
+                  r, g, b, a = raw_sa[i], raw_sa[i+1], raw_sa[i+2], raw_sa[i+3]
+                  if 20 <= a <= 110 and max(r, g, b) > a + 35:
+                      straight_hits += 1
+              print("Straight-alpha translucent effect pixels verified:", straight_hits)
+              assert straight_hits > 1000, f"Expected straight RGBA (>1000 translucent bright pixels), got {straight_hits}!"
+              print("E2E MOBILE-PARITY GPU SHADER + STRAIGHT-ALPHA TESTS PASSED 100%!")
+          finally:
+              if os.path.exists(tmp_dill_link):
+                  os.remove(tmp_dill_link)
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
           # 6. Compress cloud_renderer.dill.xz & write skia_kernel_meta.json
           xz -6 -T0 -c /tmp/cloud_renderer.dill > /tmp/cloud_renderer.dill.xz
           SHA256="$(sha256sum /tmp/cloud_renderer.dill.xz | awk '{print $1}')"
