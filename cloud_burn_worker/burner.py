@@ -2401,6 +2401,25 @@ def _build_color_grade_filters(grade: Dict[str, Any]) -> List[str]:
         strength = int(round(_clamp(grain * 26.0, 1.0, 28.0)))
         filters.append(f"noise=alls={strength}:allf=t+u")
 
+    color_wheel = str(grade.get("colorWheelPreset") or "none").strip()
+    wheel_map = {
+        "tealOrange": ((-0.045, 0.015, 0.055), (1.14, 1.02, 0.88)),
+        "kodak2383": ((-0.025, 0.010, 0.032), (1.10, 1.03, 0.91)),
+        "fujiVelvia": ((-0.020, 0.018, 0.038), (1.08, 1.09, 1.04)),
+        "goldenSunset": ((0.032, 0.008, -0.028), (1.16, 1.05, 0.84)),
+        "cyberNeon": ((0.038, -0.025, 0.068), (1.08, 0.96, 1.16)),
+        "bleachBypass": ((-0.035, -0.028, -0.018), (1.06, 1.06, 1.08)),
+        "pastelDream": ((0.042, 0.028, 0.052), (1.06, 1.01, 1.05)),
+        "emeraldShadow": ((-0.035, 0.030, 0.018), (1.05, 1.04, 0.92)),
+    }
+    if color_wheel in wheel_map:
+        (lr, lg, lb), (gr, gg, gb) = wheel_map[color_wheel]
+        filters.append(
+            f"lutrgb=r='clip(val*{gr:.3f}+{lr * 255.0:.1f},0,255)'"
+            f":g='clip(val*{gg:.3f}+{lg * 255.0:.1f},0,255)'"
+            f":b='clip(val*{gb:.3f}+{lb * 255.0:.1f},0,255)'"
+        )
+
     if vignette > 0.05:
         ang = _clamp(vignette * (math.pi / 3.5), 0.1, math.pi / 2.2)
         filters.append(f"vignette=angle={ang:.3f}")
@@ -2529,7 +2548,7 @@ def _build_video_transform_filters(
     # crop/rotate/Lanczos scale/eq filters — saves ~2.5x CPU on 60fps videos!
     spd = _clamp(float(speed or 1.0), 0.25, 4.0)
     if abs(spd - 1.0) > 0.01:
-        vf.append(f"setpts=PTS/{spd:.5f}")
+        vf.append(f"setpts=(PTS-STARTPTS)/{spd:.5f}")
     if target_fps is not None and target_fps > 0:
         vf.append(f"fps={int(target_fps)}")
 
@@ -2558,8 +2577,11 @@ def _build_video_transform_filters(
     if flip_v:
         vf.append("vflip")
 
-    if str(fit_mode).lower() in ("cover", "fill", "crop"):
+    fit_l = str(fit_mode).lower().strip()
+    if fit_l in ("cover", "fill", "crop"):
         vf.append(f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=bilinear,crop={width}:{height}")
+    elif fit_l == "stretch":
+        vf.append(f"scale={width}:{height}:flags=bilinear")
     else:
         vf.append(f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bilinear,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black")
 
@@ -2569,6 +2591,353 @@ def _build_video_transform_filters(
 
     vf.append("setsar=1")
     return vf
+
+
+_NVDEC_PROBE_CACHE: Dict[str, bool] = {}
+
+
+def _probe_nvdec_cuda(ffmpeg_bin: str, encoder: str) -> bool:
+    if encoder != "h264_nvenc":
+        return False
+    if os.environ.get("SINHALA_DISABLE_NVDEC", "").strip() == "1":
+        return False
+    if ffmpeg_bin in _NVDEC_PROBE_CACHE:
+        return _NVDEC_PROBE_CACHE[ffmpeg_bin]
+    ok = False
+    try:
+        out = subprocess.check_output(
+            [ffmpeg_bin, "-hide_banner", "-hwaccels"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        ok = "cuda" in [ln.strip().lower() for ln in out.splitlines()]
+    except Exception:
+        ok = False
+    _NVDEC_PROBE_CACHE[ffmpeg_bin] = ok
+    return ok
+
+
+def _probe_video_stream_info(path: str, ffprobe_bin: str) -> Tuple[str, str, int, int]:
+    """Returns (codec_name, pix_fmt, upright_width, upright_height)."""
+    try:
+        raw = subprocess.check_output(
+            [
+                ffprobe_bin,
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,pix_fmt,width,height:stream_tags=rotate:stream_side_data=rotation",
+                "-of", "json",
+                path,
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+        data = json.loads(raw)
+        st = (data.get("streams") or [{}])[0]
+        codec = str(st.get("codec_name") or "").lower()
+        pix = str(st.get("pix_fmt") or "").lower()
+        w = int(st.get("width") or 0)
+        h = int(st.get("height") or 0)
+        rot = 0
+        tags = st.get("tags") or {}
+        if tags.get("rotate") is not None:
+            try:
+                rot = abs(int(float(str(tags["rotate"])))) % 360
+            except Exception:
+                rot = 0
+        for sd in st.get("side_data_list") or []:
+            if isinstance(sd, dict) and sd.get("rotation") is not None:
+                try:
+                    rot = abs(int(float(str(sd["rotation"])))) % 360
+                except Exception:
+                    pass
+        if rot in (90, 270):
+            w, h = h, w
+        return codec, pix, w, h
+    except Exception:
+        return "", "", 0, 0
+
+
+def _nvdec_input_args(path: str, ffprobe_bin: str, nvdec_ok: bool) -> List[str]:
+    if not nvdec_ok:
+        return []
+    codec, pix, _, _ = _probe_video_stream_info(path, ffprobe_bin)
+    if codec in ("h264", "hevc", "vp9", "mpeg4", "vp8") and pix in ("", "yuv420p", "nv12", "yuvj420p"):
+        return ["-hwaccel", "cuda"]
+    return []
+
+
+def _prepare_trimmed_loop_source(
+    src_path: str,
+    trim_s: float,
+    trim_e: float,
+    work_dir: str,
+    tag: str,
+    ffmpeg_bin: str,
+    ffprobe_bin: str,
+    nvdec_ok: bool,
+) -> Tuple[str, bool]:
+    """
+    When a looping video clip/BG segment has custom [trim_s..trim_e], extracts that exact
+    sub-span ONCE so `-stream_loop -1` loops strictly inside [trim_s..trim_e] (1:1 mobile parity!).
+    Returns (path_to_use, was_pretrimmed).
+    """
+    probed = _probe_duration(src_path, ffprobe_bin)
+    if probed <= 0.1:
+        return src_path, False
+    needs_trim = trim_s > 0.05 or (trim_e > trim_s + 0.1 and trim_e < probed - 0.15)
+    if not needs_trim:
+        return src_path, False
+    span = max(0.2, (trim_e if trim_e > trim_s + 0.1 else probed) - trim_s)
+    out_p = os.path.join(work_dir, f"loop_trim_{tag}.mp4")
+    if os.path.isfile(out_p) and os.path.getsize(out_p) > 256:
+        return out_p, True
+    try:
+        dec_hw = _nvdec_input_args(src_path, ffprobe_bin, nvdec_ok)
+        v_enc = (
+            ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "16", "-b:v", "0"]
+            if nvdec_ok
+            else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16"]
+        )
+        cmd = [
+            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            *dec_hw,
+            "-ss", f"{trim_s:.3f}",
+            "-t", f"{span:.3f}",
+            "-i", src_path,
+            *v_enc,
+            "-c:a", "aac", "-b:a", "192k",
+            out_p,
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        if res.returncode == 0 and os.path.isfile(out_p) and os.path.getsize(out_p) > 256:
+            return out_p, True
+    except Exception:
+        pass
+    return src_path, False
+
+
+def _prepare_pip_frame_packs(
+    pip_items: List[Dict[str, Any]],
+    asset_paths: Dict[str, str],
+    width: int,
+    height: int,
+    fps: int,
+    duration_sec: float,
+    work_dir: str,
+    ffmpeg_bin: str,
+    ffprobe_bin: str,
+    nvdec_ok: bool,
+    turbo_live_raw: Any = None,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Pre-decodes every visible PIP Overlay Video ONCE using Tesla T4 NVDEC into a fast
+    random-access frame pack read directly by Flutter GPU Skia (`AnimatedStyledMediaView`)!
+      - Short/looped PIPs (raw RGBA <= 450 MB): `raw_rgba` (0.1ms/frame, 0% CPU decode!)
+      - Long PIPs (> 450 MB raw): `fpack_jpeg` (`FPK1` indexed JPEG container, ~30 KB/frame!)
+    Delivers 100% mobile parity (exact Z-order, Turbo Live, rounded corners, circle, 8 masks,
+    12 blend modes, 3-pass YCbCr Chroma Key + spill suppression, 24 filters + 15 adjust +
+    8 color wheels, 33 Photo FX, 12 styles, 22 animations) AND removes CPU PIP bottlenecks!
+    """
+    packs: Dict[str, Dict[str, Any]] = {}
+    if not pip_items:
+        return packs
+
+    # Find max Turbo Live scale per media id so zooming a PIP stays crisp!
+    max_turbo_scale: Dict[str, float] = {}
+    if isinstance(turbo_live_raw, dict):
+        s_tracks = turbo_live_raw.get("scalarTracks") or {}
+        if isinstance(s_tracks, dict):
+            for k, samples in s_tracks.items():
+                ks = str(k)
+                if ks.startswith("media:") and ks.endswith(".scale") and isinstance(samples, list):
+                    mid = ks[len("media:"):-len(".scale")]
+                    for sp in samples:
+                        if isinstance(sp, dict) and sp.get("v") is not None:
+                            try:
+                                v = float(sp["v"])
+                                if v > max_turbo_scale.get(mid, 0.0):
+                                    max_turbo_scale[mid] = v
+                            except Exception:
+                                pass
+
+    t_start_all = time.time()
+    for idx_p, pip in enumerate(pip_items):
+        mid = str(pip.get("id") or f"pip_{idx_p}")
+        p = asset_paths.get(str(pip.get("assetKey") or ""), "")
+        if not p or not os.path.isfile(p):
+            continue
+
+        trim_s = max(0.0, _seconds_from_spec(pip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+        trim_e = _seconds_from_spec(pip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+        spd = _clamp(float(pip.get("speed") or 1.0), 0.25, 4.0)
+        loop_p = bool(pip.get("isLooping") if pip.get("isLooping") is not None else pip.get("loopVideo", True))
+        start_s = 0.0 if bool(pip.get("isVisibleAlways", True)) else max(0.0, float(pip.get("startSeconds") or 0.0))
+        end_s = duration_sec if bool(pip.get("isVisibleAlways", True)) else min(duration_sec, max(start_s + 0.1, float(pip.get("endSeconds") or duration_sec)))
+        if start_s >= duration_sec - 0.05:
+            continue
+        active_span = max(0.1, end_s - start_s)
+
+        probed_dur = _probe_duration(p, ffprobe_bin)
+        if trim_e <= trim_s + 0.05:
+            trim_e = max(trim_s + 0.2, probed_dur if probed_dur > trim_s + 0.2 else trim_s + 5.0)
+        src_span = max(0.1, (trim_e - trim_s) / spd)
+        unique_sec = min(src_span, active_span) if loop_p else min(src_span, active_span)
+        unique_frames_est = max(1, int(math.ceil(unique_sec * fps)))
+
+        _, _, src_w, src_h = _probe_video_stream_info(p, ffprobe_bin)
+        if src_w <= 0 or src_h <= 0:
+            src_w, src_h = 720, 1280
+
+        cl = _clamp(float(pip.get("cropLeft") or 0.0), 0.0, 0.96)
+        ct = _clamp(float(pip.get("cropTop") or 0.0), 0.0, 0.96)
+        cr = _clamp(float(pip.get("cropRight") if pip.get("cropRight") is not None else 1.0), cl + 0.04, 1.0)
+        cb = _clamp(float(pip.get("cropBottom") if pip.get("cropBottom") is not None else 1.0), ct + 0.04, 1.0)
+        vis_w = max(2.0, src_w * (cr - cl))
+        vis_h = max(2.0, src_h * (cb - ct))
+        aspect = vis_w / vis_h
+
+        base_scale = _clamp(float(pip.get("scale") if pip.get("scale") is not None else (pip.get("widthFactor") or 0.35)), 0.04, 3.0)
+        eff_scale = _clamp(max(base_scale, max_turbo_scale.get(mid, base_scale)), 0.08, 1.35)
+        max_edge = 720 if unique_sec <= 25.0 else 540
+        target_w = int(round(eff_scale * width))
+        target_h = int(round(target_w / max(0.15, aspect)))
+        if max(target_w, target_h) > max_edge:
+            k = max_edge / float(max(target_w, target_h))
+            target_w = int(round(target_w * k))
+            target_h = int(round(target_h * k))
+        pip_w = max(32, (target_w // 2) * 2)
+        pip_h = max(32, (target_h // 2) * 2)
+
+        vf: List[str] = []
+        if abs(spd - 1.0) > 0.01:
+            vf.append(f"setpts=PTS/{spd:.5f}")
+        vf.append(f"fps={fps}")
+        vf.append(f"trim=duration={unique_sec:.3f},setpts=PTS-STARTPTS")
+        if cl > 0.002 or ct > 0.002 or cr < 0.998 or cb < 0.998:
+            vf.append(f"crop=iw*{cr - cl:.5f}:ih*{cb - ct:.5f}:iw*{cl:.5f}:ih*{ct:.5f}")
+        vf.append(f"scale={pip_w}:{pip_h}:flags=bilinear")
+
+        raw_bytes_est = unique_frames_est * pip_w * pip_h * 4
+        use_raw_rgba = raw_bytes_est <= 450 * 1024 * 1024
+        dec_hw = _nvdec_input_args(p, ffprobe_bin, nvdec_ok)
+        base_in = ["-hide_banner", "-loglevel", "error", *dec_hw]
+        if trim_s > 0.01:
+            base_in.extend(["-ss", f"{trim_s:.3f}"])
+        base_in.extend(["-t", f"{(unique_sec * spd) + 0.25:.3f}", "-i", p])
+
+        if use_raw_rgba:
+            pack_path = os.path.join(work_dir, f"pip_pack_{idx_p}.rgba")
+            cmd = [
+                ffmpeg_bin, "-y", *base_in,
+                "-an", "-sn",
+                "-vf", ",".join(vf),
+                "-f", "rawvideo", "-pix_fmt", "rgba",
+                pack_path,
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+            if res.returncode != 0 and dec_hw:
+                # Fallback cleanly to SW decode if NVDEC rejected exotic codec/profile
+                cmd_sw = [c for c in cmd if c not in ("-hwaccel", "cuda")]
+                res = subprocess.run(cmd_sw, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+            if res.returncode == 0 and os.path.isfile(pack_path):
+                frame_bytes = pip_w * pip_h * 4
+                fcount = os.path.getsize(pack_path) // max(1, frame_bytes)
+                if fcount > 0:
+                    packs[mid] = {
+                        "format": "raw_rgba",
+                        "path": pack_path,
+                        "width": pip_w,
+                        "height": pip_h,
+                        "frameCount": fcount,
+                        "fps": float(fps),
+                        "isLooping": loop_p,
+                    }
+        else:
+            pack_path = os.path.join(work_dir, f"pip_pack_{idx_p}.fpack")
+            def _run_mjpeg_pack(use_hw: bool) -> int:
+                in_args_loc = ["-hide_banner", "-loglevel", "error", *(dec_hw if use_hw else [])]
+                if trim_s > 0.01:
+                    in_args_loc.extend(["-ss", f"{trim_s:.3f}"])
+                in_args_loc.extend(["-t", f"{(unique_sec * spd) + 0.25:.3f}", "-i", p])
+                cmd = [
+                    ffmpeg_bin, *in_args_loc,
+                    "-an", "-sn",
+                    "-vf", ",".join(vf),
+                    "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4",
+                    "pipe:1",
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                frames_jpg: List[bytes] = []
+                buf = bytearray()
+                try:
+                    assert proc.stdout is not None
+                    while True:
+                        chunk = proc.stdout.read(262144)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        while True:
+                            soi = buf.find(b"\xff\xd8")
+                            if soi < 0:
+                                buf.clear()
+                                break
+                            if soi > 0:
+                                del buf[:soi]
+                            eoi = buf.find(b"\xff\xd9", 2)
+                            if eoi < 0:
+                                break
+                            frames_jpg.append(bytes(buf[: eoi + 2]))
+                            del buf[: eoi + 2]
+                    proc.wait(timeout=30)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                if not frames_jpg:
+                    return 0
+                cnt = len(frames_jpg)
+                header_bytes = 16 + (cnt + 1) * 8
+                cur_off = header_bytes
+                offsets = [cur_off]
+                for jb in frames_jpg:
+                    cur_off += len(jb)
+                    offsets.append(cur_off)
+                with open(pack_path, "wb") as out_f:
+                    out_f.write(struct.pack(">4I", 0x46504B31, cnt, pip_w, pip_h))
+                    for off in offsets:
+                        out_f.write(struct.pack(">Q", off))
+                    for jb in frames_jpg:
+                        out_f.write(jb)
+                return cnt
+
+            fcount = _run_mjpeg_pack(bool(dec_hw))
+            if fcount <= 0 and dec_hw:
+                fcount = _run_mjpeg_pack(False)
+            if fcount > 0:
+                packs[mid] = {
+                    "format": "fpack_jpeg",
+                    "path": pack_path,
+                    "width": pip_w,
+                    "height": pip_h,
+                    "frameCount": fcount,
+                    "fps": float(fps),
+                    "isLooping": loop_p,
+                }
+
+    if packs:
+        el = time.time() - t_start_all
+        desc = ", ".join(
+            f"{v['width']}x{v['height']}x{v['frameCount']}f ({v['format']})"
+            for v in packs.values()
+        )
+        print(
+            f"  🎬 Pre-decoded {len(packs)} Overlay Video(s) for 100% GPU Skia Parity in {el:.1f}s "
+            f"[NVDEC={'ON' if nvdec_ok else 'OFF'}]: {desc}",
+            flush=True,
+        )
+    return packs
 
 
 # ---------------------------------------------------------------------------
@@ -3267,11 +3636,14 @@ def burn_manifest(
         base_shader_fx_code = 0
         base_post_fx_mode = 0
 
+    nvdec_ok = _probe_nvdec_cuda(ffmpeg_bin, encoder)
+    pip_in_flutter = bool(flutter_native_ready and pip_items)
+
     turbo_bg_eval = _TurboLiveBgEvaluator(scene_spec)
     has_blended_overlay_media = any(
         isinstance(m, dict)
         and bool(m.get("isVisible", True))
-        and str(m.get("mediaType") or "image").lower() != "video"
+        and (pip_in_flutter or str(m.get("mediaType") or "image").lower() != "video")
         and str(m.get("blendMode") or "normal").strip() not in ("", "normal")
         for m in (scene_spec.get("overlayMediaItems") or [])
     ) or turbo_bg_eval.has_any_blended_media_cue
@@ -3318,7 +3690,7 @@ def burn_manifest(
     fallback_use_gpu_shader_pipe = (
         bool(gpu_shader_bin)
         and needs_gpu_shader_pass
-        and (has_base_video or bool(pip_items) or (not needs_flutter_bg_photo))
+        and (has_base_video or (bool(pip_items) and not pip_in_flutter) or (not needs_flutter_bg_photo))
     )
 
     has_custom_bg_photo_fx = (
@@ -3332,7 +3704,7 @@ def burn_manifest(
         use_flutter_engine
         and bool(image_paths)
         and not has_base_video
-        and not pip_items
+        and (not pip_items or pip_in_flutter)
         and (not fallback_use_gpu_shader_pipe)
         and has_custom_bg_photo_fx
     )
@@ -3370,7 +3742,9 @@ def burn_manifest(
     planned_direct_uses_bg_slides = False
     planned_direct_render_bg_in_flutter = False
     if direct_capture_eligible:
-        if (not has_base_video) and (not pip_items) and (width % 4 == 0) and (height % 2 == 0):
+        # When Overlay Videos (PIP) render directly inside Flutter GPU Skia (`pip_in_flutter`),
+        # projects without base clips/BG videos stay on the blazing-fast Direct GPU NV12 pipeline!
+        if (not has_base_video) and ((not pip_items) or pip_in_flutter) and (width % 4 == 0) and (height % 2 == 0):
             planned_direct_mode = "nv12"
             if needs_flutter_bg_photo and bool(image_paths):
                 planned_direct_uses_bg_slides = False
@@ -3412,6 +3786,27 @@ def burn_manifest(
 
     work_dir = tempfile.mkdtemp(prefix="ss_cloud_burn_")
     try:
+        pip_frame_packs: Dict[str, Dict[str, Any]] = {}
+        if pip_in_flutter:
+            report(0.08, f"Preparing {len(pip_items)} Overlay Video(s) on GPU...")
+            pip_frame_packs = _prepare_pip_frame_packs(
+                pip_items=pip_items,
+                asset_paths=asset_paths,
+                width=width,
+                height=height,
+                fps=fps,
+                duration_sec=duration_sec,
+                work_dir=work_dir,
+                ffmpeg_bin=ffmpeg_bin,
+                ffprobe_bin=ffprobe_bin,
+                nvdec_ok=nvdec_ok,
+                turbo_live_raw=scene_spec.get("turboLive"),
+            )
+            if not pip_frame_packs:
+                pip_in_flutter = False
+                if planned_direct_mode == "nv12" and pip_items:
+                    planned_direct_mode = "straight_rgba"
+
         def _build_base_graph(
             skip_video_base: bool,
             render_bg_in_overlay: bool,
@@ -3419,7 +3814,10 @@ def burn_manifest(
             skip_video_dim: bool = False,
             skip_audio: bool = False,
             include_video_audio_tracks: bool = False,
+            skip_pip_video: bool = False,
+            allow_nvdec: bool = True,
         ) -> Tuple[List[str], List[str], List[str], str, List[str]]:
+            eff_nvdec = bool(nvdec_ok and allow_nvdec)
             ffmpeg_inputs_loc: List[str] = []
             filter_parts_loc: List[str] = []
             audio_labels_loc: List[str] = []
@@ -3586,254 +3984,332 @@ def burn_manifest(
                     audio_labels_loc.append(f"[{out_label}]")
 
             # --------------------------------------------------------------
-            # 1. Build Full-Duration Base Canvas -> [vcanvas] (GUARANTEED duration_sec long so
-            #    overlay_cuda / overlay NEVER hits premature EOF when a clip is shorter than audio!)
+            # 1. Build Full-Duration Base Video Stream -> [vbase]
+            #    Uses exact Mobile-Parity Non-Overlapping Segment Schedule (`concat`, ZERO
+            #    1080p CPU `overlay` pixel blending!) + Tesla T4 Hardware NVDEC!
             # --------------------------------------------------------------
             cur_v_loc = ""
             grade_filters_loc = _build_color_grade_filters(color_grade)
 
             if not skip_video_base:
-                if valid_bg_segs:
-                    seg_v_labels = []
-                    for idx_s, seg in enumerate(valid_bg_segs):
-                        p = asset_paths[str(seg["assetKey"])]
-                        trim_s = max(0.0, _seconds_from_spec(seg, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
-                        trim_e = _seconds_from_spec(seg, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
-                        tl_start_s = max(0.0, _seconds_from_spec(seg, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
-                        spd = _clamp(float(seg.get("speed") or 1.0), 0.25, 4.0)
-                        loop_v = bool(seg.get("loop") if seg.get("loop") is not None else seg.get("loopVideo", True))
-                        seg_dur = (
-                            max(0.2, (trim_e - trim_s) / spd)
-                            if trim_e > trim_s
-                            else duration_sec / max(1, len(valid_bg_segs))
-                        )
-                        if len(valid_bg_segs) == 1 and loop_v:
-                            seg_dur = duration_sec
-
-                        in_args: List[str] = ["-thread_queue_size", "64"]
-                        if loop_v:
-                            in_args.extend(["-stream_loop", "-1"])
-                        if trim_s > 0.01:
-                            in_args.extend(["-ss", f"{trim_s:.3f}"])
-                        if trim_e > trim_s and not loop_v:
-                            in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
-                        in_args.extend(["-i", p])
-                        ii = add_in(in_args)
-
-                        seg_fit = str(seg.get("fitMode") or fit_mode)
-                        v_chain = _build_video_transform_filters(
-                            width=width,
-                            height=height,
-                            fit_mode=seg_fit,
-                            crop_l=float(seg.get("cropLeft") or 0.0),
-                            crop_t=float(seg.get("cropTop") or 0.0),
-                            crop_r=float(seg.get("cropRight") if seg.get("cropRight") is not None else 1.0),
-                            crop_b=float(seg.get("cropBottom") if seg.get("cropBottom") is not None else 1.0),
-                            rotation_deg=float(seg.get("rotationDeg") if seg.get("rotationDeg") is not None else (seg.get("rotationDegrees") or 0.0)),
-                            flip_h=bool(seg.get("flipH") if seg.get("flipH") is not None else seg.get("flipHorizontal", False)),
-                            flip_v=bool(seg.get("flipV") if seg.get("flipV") is not None else seg.get("flipVertical", False)),
-                            speed=spd,
-                            dim_opacity=float(seg.get("dimOpacity") if seg.get("dimOpacity") is not None else dim_opacity),
-                            target_fps=fps,
-                        )
-                        seg_grade = _build_color_grade_filters(seg.get("colorGrade") or {})
-                        if seg_grade:
-                            v_chain.extend(seg_grade)
-                        seg_op = _clamp(float(seg.get("opacity") if seg.get("opacity") is not None else 1.0), 0.05, 1.0)
-                        if seg_op < 0.995:
-                            v_chain.append(f"lutrgb=r='val*{seg_op:.3f}':g='val*{seg_op:.3f}':b='val*{seg_op:.3f}'")
-                        v_chain.append(f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS")
-                        vf_in_s = _seconds_from_spec(seg, "videoFadeInUs", "videoFadeInMs", "videoFadeInSeconds", 0.0)
-                        vf_out_s = _seconds_from_spec(seg, "videoFadeOutUs", "videoFadeOutMs", "videoFadeOutSeconds", 0.0)
-                        if vf_in_s > 0.02:
-                            v_chain.append(f"fade=t=in:st=0:d={vf_in_s:.3f}")
-                        if vf_out_s > 0.02 and seg_dur > vf_out_s:
-                            v_chain.append(f"fade=t=out:st={max(0.0, seg_dur - vf_out_s):.3f}:d={vf_out_s:.3f}")
-                        lbl = f"bgv{idx_s}"
-                        filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
-                        seg_v_labels.append(f"[{lbl}]")
-
-                        vol = float(seg.get("volume") if seg.get("volume") is not None else 0.0)
-                        muted = bool(seg.get("muteAudio") if seg.get("muteAudio") is not None else seg.get("isMuted", vol <= 0.001))
-                        if (not skip_audio) and (not muted) and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
-                            tl_start_ms = int(round(tl_start_s * 1000))
-                            a_chain = [
-                                f"atrim=duration={seg_dur * spd:.3f}",
-                                "asetpts=PTS-STARTPTS",
-                                _atempo_chain(spd),
-                                f"volume={vol:.3f}",
-                            ]
-                            fade_in_s = _seconds_from_spec(seg, "fadeInUs", "fadeInMs", "fadeInSeconds", 0.0)
-                            fade_out_s = _seconds_from_spec(seg, "fadeOutUs", "fadeOutMs", "fadeOutSeconds", 0.0)
-                            if fade_in_s > 0.05:
-                                a_chain.append(f"afade=t=in:st=0:d={fade_in_s:.2f}")
-                            if fade_out_s > 0.05 and seg_dur > fade_out_s:
-                                a_chain.append(f"afade=t=out:st={max(0.0, seg_dur - fade_out_s):.2f}:d={fade_out_s:.2f}")
-                            if tl_start_ms > 0:
-                                a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
-                            a_lbl = f"bga{idx_s}"
-                            filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{a_lbl}]")
-                            audio_labels_loc.append(f"[{a_lbl}]")
-
-                    if len(seg_v_labels) == 1:
-                        filter_parts_loc.append(
-                            f"{seg_v_labels[0]}tpad=stop_mode=clone:stop_duration={duration_sec:.3f},"
-                            f"trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vcanvas]"
-                        )
-                    else:
-                        filter_parts_loc.append(
-                            f"{''.join(seg_v_labels)}concat=n={len(seg_v_labels)}:v=1:a=0,"
-                            f"tpad=stop_mode=clone:stop_duration={duration_sec:.3f},"
-                            f"trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vcanvas]"
-                        )
-
-                elif video_path and os.path.exists(video_path) and mode in ("video", "audio_video_bg"):
-                    loop_bg = mode == "audio_video_bg"
-                    in_args = ["-thread_queue_size", "64"] + (["-stream_loop", "-1"] if loop_bg else []) + ["-i", video_path]
-                    ii = add_in(in_args)
-                    v_chain = _build_video_transform_filters(
-                        width=width,
-                        height=height,
-                        fit_mode=fit_mode,
-                        dim_opacity=0.0 if skip_video_dim else (dim_opacity if loop_bg else 0.0),
-                        target_fps=fps,
-                    )
-                    v_chain.append(f"tpad=stop_mode=clone:stop_duration={duration_sec:.3f}")
-                    v_chain.append(f"trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS")
-                    filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[vcanvas]")
-                    if (not skip_audio) and (not loop_bg) and (not audio_path) and _has_audio_stream(video_path, ffprobe_bin):
-                        _append_primary_audio_stream(ii, "amain")
-
-                elif image_paths and not render_bg_in_overlay:
-                    per_img = duration_sec / max(1, len(image_paths))
-                    img_labels = []
-                    for idx_i, ip in enumerate(image_paths):
-                        baked_png = os.path.join(work_dir, f"bg_baked_{idx_i}.png")
-                        try:
-                            _bake_static_bg_photo(ip, width, height, dim_opacity, baked_png)
-                            ii = add_in(["-loop", "1", "-framerate", str(fps), "-t", f"{per_img:.3f}", "-i", baked_png])
-                            lbl = f"bgimg{idx_i}"
-                            filter_parts_loc.append(f"[{ii}:v]setsar=1,setpts=PTS-STARTPTS[{lbl}]")
-                        except Exception:
-                            ii = add_in(["-loop", "1", "-framerate", str(fps), "-t", f"{per_img:.3f}", "-i", ip])
-                            v_chain = _build_video_transform_filters(
-                                width=width,
-                                height=height,
-                                fit_mode="cover",
-                                dim_opacity=dim_opacity,
-                            )
-                            v_chain.append("setpts=PTS-STARTPTS")
-                            lbl = f"bgimg{idx_i}"
-                            filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
-                        img_labels.append(f"[{lbl}]")
-                    if len(img_labels) == 1:
-                        filter_parts_loc.append(f"{img_labels[0]}trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vcanvas]")
-                    else:
-                        filter_parts_loc.append(
-                            f"{''.join(img_labels)}concat=n={len(img_labels)}:v=1:a=0,trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vcanvas]"
-                        )
-                else:
-                    grad_png = os.path.join(work_dir, "gradient_bg.png")
-                    _create_gradient_image(width, height, manifest.get("gradientColors") or [], dim_opacity, grad_png)
-                    ii = add_in(["-loop", "1", "-framerate", str(fps), "-t", f"{duration_sec:.3f}", "-i", grad_png])
-                    filter_parts_loc.append(f"[{ii}:v]setsar=1,trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vcanvas]")
-
-                # ----------------------------------------------------------
-                # 1B. Overlay Multi-Clip Timeline Videos (`valid_tl_clips`) at
-                #     their exact [timelineStartSeconds..timelineEndSeconds]!
-                #     Base [vcanvas] guarantees full `duration_sec` length (ZERO EOF stall!).
-                # ----------------------------------------------------------
-                cur_base_lbl = "vcanvas"
+                # Helper to resolve normalized (tl_start, tl_end, trim_s, trim_e, spd, loop) for clips & BG segments
+                parsed_clips = []
                 for idx_c, clip in enumerate(valid_tl_clips):
                     p = asset_paths[str(clip["assetKey"])]
                     trim_s = max(0.0, _seconds_from_spec(clip, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
                     trim_e = _seconds_from_spec(clip, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
                     tl_start_s = max(0.0, _seconds_from_spec(clip, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
-                    if tl_start_s >= duration_sec - 0.05:
-                        continue
                     spd = _clamp(float(clip.get("speed") or 1.0), 0.25, 4.0)
                     loop_c = bool(clip.get("loop", False))
                     if trim_e <= trim_s + 0.05:
                         probed_c = _probe_duration(p, ffprobe_bin)
                         trim_e = max(trim_s + 0.2, probed_c if probed_c > trim_s + 0.2 else trim_s + 5.0)
-                    clip_dur = min(duration_sec - tl_start_s, max(0.1, (trim_e - trim_s) / spd))
+                    clip_dur = max(0.1, (trim_e - trim_s) / spd)
                     tl_end_s = min(duration_sec, tl_start_s + clip_dur)
+                    if tl_start_s < duration_sec - 0.035 and tl_end_s > tl_start_s + 0.035:
+                        parsed_clips.append({
+                            "idx": idx_c, "spec": clip, "path": p,
+                            "tl_start": tl_start_s, "tl_end": tl_end_s,
+                            "trim_s": trim_s, "trim_e": trim_e,
+                            "spd": spd, "loop": loop_c, "full_dur": tl_end_s - tl_start_s,
+                        })
 
-                    in_args = ["-thread_queue_size", "64"]
-                    if loop_c:
-                        in_args.extend(["-stream_loop", "-1"])
-                    if trim_s > 0.01:
-                        in_args.extend(["-ss", f"{trim_s:.3f}"])
-                    if trim_e > trim_s and not loop_c:
-                        in_args.extend(["-t", f"{(trim_e - trim_s) + 0.15:.3f}"])
-                    in_args.extend(["-i", p])
-                    ii = add_in(in_args)
+                parsed_bgs = []
+                is_single_bg = len(valid_bg_segs) == 1
+                for idx_s, seg in enumerate(valid_bg_segs):
+                    p = asset_paths[str(seg["assetKey"])]
+                    trim_s = max(0.0, _seconds_from_spec(seg, "trimStartUs", "trimStartMs", "trimStartSeconds", 0.0))
+                    trim_e = _seconds_from_spec(seg, "trimEndUs", "trimEndMs", "trimEndSeconds", 0.0)
+                    tl_start_s = max(0.0, _seconds_from_spec(seg, "timelineStartUs", "timelineStartMs", "timelineStartSeconds", 0.0))
+                    spd = _clamp(float(seg.get("speed") or 1.0), 0.25, 4.0)
+                    loop_v = bool(seg.get("loop") if seg.get("loop") is not None else seg.get("loopVideo", True))
+                    if trim_e <= trim_s + 0.05:
+                        probed_b = _probe_duration(p, ffprobe_bin)
+                        trim_e = max(trim_s + 0.2, probed_b if probed_b > trim_s + 0.2 else trim_s + 5.0)
+                    seg_dur = duration_sec if (is_single_bg and loop_v) else max(0.1, (trim_e - trim_s) / spd)
+                    tl_end_s = duration_sec if (is_single_bg and loop_v) else min(duration_sec, tl_start_s + seg_dur)
+                    if tl_start_s < duration_sec - 0.035 and tl_end_s > tl_start_s + 0.035:
+                        parsed_bgs.append({
+                            "idx": idx_s, "spec": seg, "path": p,
+                            "tl_start": tl_start_s, "tl_end": tl_end_s,
+                            "trim_s": trim_s, "trim_e": trim_e,
+                            "spd": spd, "loop": loop_v, "full_dur": tl_end_s - tl_start_s,
+                        })
 
-                    c_fit = str(clip.get("fitMode") or "") or fit_mode
+                # Pre-bake static fallback canvas (gradient or baked slideshow photos) only if needed
+                grad_png_cache: List[str] = []
+                baked_photo_cache: List[str] = []
+
+                def _get_grad_png() -> str:
+                    if not grad_png_cache:
+                        gp = os.path.join(work_dir, "gradient_bg.png")
+                        _create_gradient_image(width, height, manifest.get("gradientColors") or [], dim_opacity, gp)
+                        grad_png_cache.append(gp)
+                    return grad_png_cache[0]
+
+                def _get_baked_photos() -> List[str]:
+                    if not baked_photo_cache and image_paths:
+                        for idx_i, ip in enumerate(image_paths):
+                            bp = os.path.join(work_dir, f"bg_baked_{idx_i}.png")
+                            try:
+                                _bake_static_bg_photo(ip, width, height, dim_opacity, bp)
+                                baked_photo_cache.append(bp)
+                            except Exception:
+                                baked_photo_cache.append(ip)
+                    return baked_photo_cache
+
+                def _emit_video_segment(
+                    seg_idx: int,
+                    seg_start: float,
+                    seg_end: float,
+                    src_entry: Dict[str, Any],
+                    is_bg_seg: bool,
+                ) -> str:
+                    spec = src_entry["spec"]
+                    p = src_entry["path"]
+                    spd = src_entry["spd"]
+                    loop_flag = src_entry["loop"]
+                    trim_s = src_entry["trim_s"]
+                    trim_e = src_entry["trim_e"]
+                    seg_dur = max(0.05, seg_end - seg_start)
+                    rel_offset = max(0.0, seg_start - src_entry["tl_start"])
+                    src_span = max(0.1, trim_e - trim_s)
+
+                    use_path = p
+                    eff_seek = trim_s + rel_offset * spd
+                    if loop_flag:
+                        use_path, pretrimmed = _prepare_trimmed_loop_source(
+                            p, trim_s, trim_e, work_dir,
+                            f"{'bg' if is_bg_seg else 'cl'}_{src_entry['idx']}",
+                            ffmpeg_bin, ffprobe_bin, nvdec_ok,
+                        )
+                        eff_seek = ((rel_offset * spd) % src_span) if pretrimmed else (trim_s + ((rel_offset * spd) % src_span))
+
+                    dec_hw = _nvdec_input_args(use_path, ffprobe_bin, eff_nvdec)
+                    in_args_s: List[str] = ["-thread_queue_size", "64", *dec_hw]
+                    if loop_flag:
+                        in_args_s.extend(["-stream_loop", "-1"])
+                    if eff_seek > 0.01:
+                        in_args_s.extend(["-ss", f"{eff_seek:.3f}"])
+                    if not loop_flag:
+                        in_args_s.extend(["-t", f"{seg_dur * spd + 0.25:.3f}"])
+                    in_args_s.extend(["-i", use_path])
+                    ii = add_in(in_args_s)
+
+                    c_fit = str(spec.get("fitMode") or "") or ("cover" if is_bg_seg else fit_mode)
+                    c_dim = float(spec.get("dimOpacity") if spec.get("dimOpacity") is not None else dim_opacity) if is_bg_seg else 0.0
                     v_chain = _build_video_transform_filters(
                         width=width,
                         height=height,
                         fit_mode=c_fit,
-                        crop_l=float(clip.get("cropLeft") or 0.0),
-                        crop_t=float(clip.get("cropTop") or 0.0),
-                        crop_r=float(clip.get("cropRight") if clip.get("cropRight") is not None else 1.0),
-                        crop_b=float(clip.get("cropBottom") if clip.get("cropBottom") is not None else 1.0),
-                        rotation_deg=float(clip.get("rotationDeg") if clip.get("rotationDeg") is not None else (clip.get("rotationDegrees") or 0.0)),
-                        flip_h=bool(clip.get("flipH") if clip.get("flipH") is not None else clip.get("flipHorizontal", False)),
-                        flip_v=bool(clip.get("flipV") if clip.get("flipV") is not None else clip.get("flipVertical", False)),
+                        crop_l=float(spec.get("cropLeft") or 0.0),
+                        crop_t=float(spec.get("cropTop") or 0.0),
+                        crop_r=float(spec.get("cropRight") if spec.get("cropRight") is not None else 1.0),
+                        crop_b=float(spec.get("cropBottom") if spec.get("cropBottom") is not None else 1.0),
+                        rotation_deg=float(spec.get("rotationDeg") if spec.get("rotationDeg") is not None else (spec.get("rotationDegrees") or 0.0)),
+                        flip_h=bool(spec.get("flipH") if spec.get("flipH") is not None else spec.get("flipHorizontal", False)),
+                        flip_v=bool(spec.get("flipV") if spec.get("flipV") is not None else spec.get("flipVertical", False)),
                         speed=spd,
+                        dim_opacity=0.0 if skip_video_dim else c_dim,
                         target_fps=fps,
                     )
-                    c_grade = _build_color_grade_filters(clip.get("colorGrade") or {})
+                    c_grade = _build_color_grade_filters(spec.get("colorGrade") or {})
                     if c_grade:
                         v_chain.extend(c_grade)
-                    c_op = _clamp(float(clip.get("opacity") if clip.get("opacity") is not None else 1.0), 0.05, 1.0)
+                    c_op = _clamp(float(spec.get("opacity") if spec.get("opacity") is not None else 1.0), 0.05, 1.0)
                     if c_op < 0.995:
                         v_chain.append(f"lutrgb=r='val*{c_op:.3f}':g='val*{c_op:.3f}':b='val*{c_op:.3f}'")
-                    v_chain.append(f"trim=duration={clip_dur:.3f},setpts=PTS-STARTPTS")
-                    vf_in_s = _seconds_from_spec(clip, "videoFadeInUs", "videoFadeInMs", "videoFadeInSeconds", 0.0)
-                    vf_out_s = _seconds_from_spec(clip, "videoFadeOutUs", "videoFadeOutMs", "videoFadeOutSeconds", 0.0)
-                    if vf_in_s > 0.02:
-                        v_chain.append(f"fade=t=in:st=0:d={vf_in_s:.3f}")
-                    if vf_out_s > 0.02 and clip_dur > vf_out_s:
-                        v_chain.append(f"fade=t=out:st={max(0.0, clip_dur - vf_out_s):.3f}:d={vf_out_s:.3f}")
-                    if tl_start_s > 0.005:
-                        v_chain.append(f"setpts=PTS+{tl_start_s:.3f}/TB")
-                    lbl = f"tlv{idx_c}"
+                    v_chain.append(f"tpad=stop_mode=clone:stop_duration={seg_dur:.3f}")
+                    v_chain.append(f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS")
+                    vf_in_s = _seconds_from_spec(spec, "videoFadeInUs", "videoFadeInMs", "videoFadeInSeconds", 0.0)
+                    vf_out_s = _seconds_from_spec(spec, "videoFadeOutUs", "videoFadeOutMs", "videoFadeOutSeconds", 0.0)
+                    if vf_in_s > 0.02 and rel_offset < vf_in_s:
+                        rem_in = max(0.05, vf_in_s - rel_offset)
+                        v_chain.append(f"fade=t=in:st=0:d={min(seg_dur, rem_in):.3f}")
+                    if vf_out_s > 0.02 and abs(seg_end - src_entry["tl_end"]) < 0.05 and seg_dur > 0.05:
+                        d_out = min(seg_dur, vf_out_s)
+                        v_chain.append(f"fade=t=out:st={max(0.0, seg_dur - d_out):.3f}:d={d_out:.3f}")
+                    v_chain.append("format=yuv420p")
+                    lbl = f"segv{seg_idx}"
                     filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
+                    return lbl
 
-                    next_base = f"vtl{idx_c}"
+                def _emit_canvas_segment(seg_idx: int, seg_start: float, seg_end: float) -> str:
+                    seg_dur = max(0.05, seg_end - seg_start)
+                    if video_path and os.path.exists(video_path) and mode in ("video", "audio_video_bg"):
+                        loop_bg = mode == "audio_video_bg"
+                        dec_hw = _nvdec_input_args(video_path, ffprobe_bin, eff_nvdec)
+                        in_args_c = ["-thread_queue_size", "64", *dec_hw]
+                        if loop_bg:
+                            in_args_c.extend(["-stream_loop", "-1"])
+                        elif seg_start > 0.01:
+                            in_args_c.extend(["-ss", f"{seg_start:.3f}"])
+                        if not loop_bg:
+                            in_args_c.extend(["-t", f"{seg_dur + 0.25:.3f}"])
+                        in_args_c.extend(["-i", video_path])
+                        ii = add_in(in_args_c)
+                        v_chain = _build_video_transform_filters(
+                            width=width,
+                            height=height,
+                            fit_mode=fit_mode,
+                            dim_opacity=0.0 if skip_video_dim else (dim_opacity if loop_bg else 0.0),
+                            target_fps=fps,
+                        )
+                        v_chain.append(f"tpad=stop_mode=clone:stop_duration={seg_dur:.3f}")
+                        v_chain.append(f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS,format=yuv420p")
+                        lbl = f"segv{seg_idx}"
+                        filter_parts_loc.append(f"[{ii}:v]{','.join(v_chain)}[{lbl}]")
+                        return lbl
+                    elif image_paths and not render_bg_in_overlay:
+                        photos = _get_baked_photos()
+                        per_img = duration_sec / max(1, len(photos))
+                        mid_t = (seg_start + seg_end) * 0.5
+                        p_idx = min(len(photos) - 1, max(0, int(mid_t / max(0.1, per_img))))
+                        ii = add_in(["-loop", "1", "-framerate", str(fps), "-t", f"{seg_dur:.3f}", "-i", photos[p_idx]])
+                        lbl = f"segv{seg_idx}"
+                        filter_parts_loc.append(f"[{ii}:v]setsar=1,trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS,format=yuv420p[{lbl}]")
+                        return lbl
+                    else:
+                        gp = _get_grad_png()
+                        ii = add_in(["-loop", "1", "-framerate", str(fps), "-t", f"{seg_dur:.3f}", "-i", gp])
+                        lbl = f"segv{seg_idx}"
+                        filter_parts_loc.append(f"[{ii}:v]setsar=1,trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS,format=yuv420p[{lbl}]")
+                        return lbl
+
+                # Build exact non-overlapping Mobile-Parity segment schedule across [0 .. duration_sec]!
+                cut_pts = {0.0, duration_sec}
+                for c in parsed_clips:
+                    cut_pts.add(round(c["tl_start"], 3))
+                    cut_pts.add(round(c["tl_end"], 3))
+                for b in parsed_bgs:
+                    cut_pts.add(round(b["tl_start"], 3))
+                    cut_pts.add(round(b["tl_end"], 3))
+                if (not parsed_bgs) and image_paths and len(image_paths) > 1 and not render_bg_in_overlay:
+                    per_img = duration_sec / float(len(image_paths))
+                    for k_i in range(1, len(image_paths)):
+                        cut_pts.add(round(k_i * per_img, 3))
+                cuts = sorted(pt for pt in cut_pts if 0.0 <= pt <= duration_sec)
+
+                sched_labels: List[str] = []
+                seg_counter = 0
+                for ci in range(len(cuts) - 1):
+                    s0, s1 = cuts[ci], cuts[ci + 1]
+                    if s1 - s0 < 0.035:
+                        continue
+                    mid = (s0 + s1) * 0.5
+                    win_clip = None
+                    for c in reversed(parsed_clips):
+                        if c["tl_start"] - 0.002 <= mid < c["tl_end"] + 0.002:
+                            win_clip = c
+                            break
+                    if win_clip is not None:
+                        lbl = _emit_video_segment(seg_counter, s0, s1, win_clip, is_bg_seg=False)
+                    else:
+                        win_bg = None
+                        for b in reversed(parsed_bgs):
+                            if b["tl_start"] - 0.002 <= mid < b["tl_end"] + 0.002:
+                                win_bg = b
+                                break
+                        if win_bg is not None:
+                            lbl = _emit_video_segment(seg_counter, s0, s1, win_bg, is_bg_seg=True)
+                        else:
+                            lbl = _emit_canvas_segment(seg_counter, s0, s1)
+                    sched_labels.append(f"[{lbl}]")
+                    seg_counter += 1
+
+                if not sched_labels:
+                    lbl = _emit_canvas_segment(0, 0.0, duration_sec)
+                    sched_labels.append(f"[{lbl}]")
+
+                if len(sched_labels) == 1:
                     filter_parts_loc.append(
-                        f"[{cur_base_lbl}][{lbl}]overlay=0:0"
-                        f":enable='between(t,{tl_start_s:.3f},{tl_end_s:.3f})'"
-                        f":shortest=0:eof_action=pass:format=yuv420:eval=init[{next_base}]"
+                        f"{sched_labels[0]}tpad=stop_mode=clone:stop_duration={duration_sec:.3f},"
+                        f"trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]"
                     )
-                    cur_base_lbl = next_base
+                else:
+                    filter_parts_loc.append(
+                        f"{''.join(sched_labels)}concat=n={len(sched_labels)}:v=1:a=0,"
+                        f"tpad=stop_mode=clone:stop_duration={duration_sec:.3f},"
+                        f"trim=duration={duration_sec:.3f},setpts=PTS-STARTPTS[vbase]"
+                    )
 
-                    vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
-                    muted = bool(clip.get("muteAudio") if clip.get("muteAudio") is not None else clip.get("isMuted", False))
-                    if (not skip_audio) and (not muted) and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
-                        tl_start_ms = int(round(tl_start_s * 1000))
+                # Attach audio streams cleanly for base video, BG segments, and Timeline Clips!
+                if not skip_audio:
+                    if video_path and os.path.exists(video_path) and mode == "video" and (not audio_path) and _has_audio_stream(video_path, ffprobe_bin):
+                        ii_a = add_in(["-thread_queue_size", "64", "-i", video_path])
+                        _append_primary_audio_stream(ii_a, "amain")
+                    for b in parsed_bgs:
+                        seg = b["spec"]
+                        p = b["path"]
+                        vol = float(seg.get("volume") if seg.get("volume") is not None else 0.0)
+                        muted = bool(seg.get("muteAudio") if seg.get("muteAudio") is not None else seg.get("isMuted", vol <= 0.001))
+                        if muted or vol <= 0.01 or not _has_audio_stream(p, ffprobe_bin):
+                            continue
+                        use_p = p
+                        if b["loop"]:
+                            use_p, _ = _prepare_trimmed_loop_source(p, b["trim_s"], b["trim_e"], work_dir, f"bg_{b['idx']}", ffmpeg_bin, ffprobe_bin, nvdec_ok)
+                        in_a = ["-thread_queue_size", "64"] + (["-stream_loop", "-1"] if b["loop"] else [])
+                        if not b["loop"] and b["trim_s"] > 0.01:
+                            in_a.extend(["-ss", f"{b['trim_s']:.3f}"])
+                        if not b["loop"]:
+                            in_a.extend(["-t", f"{b['full_dur'] * b['spd'] + 0.2:.3f}"])
+                        in_a.extend(["-i", use_p])
+                        ii_a = add_in(in_a)
                         a_chain = [
-                            f"atrim=duration={clip_dur * spd:.3f}",
+                            f"atrim=duration={b['full_dur'] * b['spd']:.3f}",
                             "asetpts=PTS-STARTPTS",
-                            _atempo_chain(spd),
+                            _atempo_chain(b["spd"]),
                             f"volume={vol:.3f}",
                         ]
-                        af_in_s = _seconds_from_spec(clip, "fadeInUs", "fadeInMs", "fadeInSeconds", 0.0)
-                        af_out_s = _seconds_from_spec(clip, "fadeOutUs", "fadeOutMs", "fadeOutSeconds", 0.0)
-                        if af_in_s > 0.05:
-                            a_chain.append(f"afade=t=in:st=0:d={af_in_s:.2f}")
-                        if af_out_s > 0.05 and clip_dur > af_out_s:
-                            a_chain.append(f"afade=t=out:st={max(0.0, clip_dur - af_out_s):.2f}:d={af_out_s:.2f}")
-                        if tl_start_ms > 0:
-                            a_chain.append(f"adelay={tl_start_ms}|{tl_start_ms}")
-                        a_lbl = f"tla{idx_c}"
-                        filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{a_lbl}]")
+                        fi_s = _seconds_from_spec(seg, "fadeInUs", "fadeInMs", "fadeInSeconds", 0.0)
+                        fo_s = _seconds_from_spec(seg, "fadeOutUs", "fadeOutMs", "fadeOutSeconds", 0.0)
+                        if fi_s > 0.05:
+                            a_chain.append(f"afade=t=in:st=0:d={fi_s:.2f}")
+                        if fo_s > 0.05 and b["full_dur"] > fo_s:
+                            a_chain.append(f"afade=t=out:st={max(0.0, b['full_dur'] - fo_s):.2f}:d={fo_s:.2f}")
+                        a_chain.append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
+                        tl_ms = int(round(b["tl_start"] * 1000))
+                        if tl_ms > 0:
+                            a_chain.append(f"adelay={tl_ms}:all=1")
+                        a_lbl = f"bga{b['idx']}"
+                        filter_parts_loc.append(f"[{ii_a}:a]{','.join(a_chain)}[{a_lbl}]")
                         audio_labels_loc.append(f"[{a_lbl}]")
-
-                if cur_base_lbl != "vbase":
-                    filter_parts_loc.append(f"[{cur_base_lbl}]null[vbase]")
+                    for c in parsed_clips:
+                        clip = c["spec"]
+                        p = c["path"]
+                        vol = float(clip.get("volume") if clip.get("volume") is not None else 1.0)
+                        muted = bool(clip.get("muteAudio") if clip.get("muteAudio") is not None else clip.get("isMuted", False))
+                        if muted or vol <= 0.01 or not _has_audio_stream(p, ffprobe_bin):
+                            continue
+                        use_p = p
+                        if c["loop"]:
+                            use_p, _ = _prepare_trimmed_loop_source(p, c["trim_s"], c["trim_e"], work_dir, f"cl_{c['idx']}", ffmpeg_bin, ffprobe_bin, nvdec_ok)
+                        in_a = ["-thread_queue_size", "64"] + (["-stream_loop", "-1"] if c["loop"] else [])
+                        if not c["loop"] and c["trim_s"] > 0.01:
+                            in_a.extend(["-ss", f"{c['trim_s']:.3f}"])
+                        if not c["loop"]:
+                            in_a.extend(["-t", f"{c['full_dur'] * c['spd'] + 0.2:.3f}"])
+                        in_a.extend(["-i", use_p])
+                        ii_a = add_in(in_a)
+                        a_chain = [
+                            f"atrim=duration={c['full_dur'] * c['spd']:.3f}",
+                            "asetpts=PTS-STARTPTS",
+                            _atempo_chain(c["spd"]),
+                            f"volume={vol:.3f}",
+                        ]
+                        fi_s = _seconds_from_spec(clip, "fadeInUs", "fadeInMs", "fadeInSeconds", 0.0)
+                        fo_s = _seconds_from_spec(clip, "fadeOutUs", "fadeOutMs", "fadeOutSeconds", 0.0)
+                        if fi_s > 0.05:
+                            a_chain.append(f"afade=t=in:st=0:d={fi_s:.2f}")
+                        if fo_s > 0.05 and c["full_dur"] > fo_s:
+                            a_chain.append(f"afade=t=out:st={max(0.0, c['full_dur'] - fo_s):.2f}:d={fo_s:.2f}")
+                        a_chain.append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
+                        tl_ms = int(round(c["tl_start"] * 1000))
+                        if tl_ms > 0:
+                            a_chain.append(f"adelay={tl_ms}:all=1")
+                        a_lbl = f"tla{c['idx']}"
+                        filter_parts_loc.append(f"[{ii_a}:a]{','.join(a_chain)}[{a_lbl}]")
+                        audio_labels_loc.append(f"[{a_lbl}]")
 
                 # ----------------------------------------------------------
                 # 2. Apply Color Grade to [vbase] -> [vcur]
@@ -3844,7 +4320,9 @@ def burn_manifest(
                     cur_v_loc = "vgraded"
 
                 # ----------------------------------------------------------
-                # 3. Composite Multi-Video PIP Overlays (STRICTLY FINITE + FAST!)
+                # 3. Composite Multi-Video PIP Overlays
+                #    When `skip_pip_video=True` (Flutter GPU Skia renders PIPs with 100% mobile
+                #    parity!), ONLY attach PIP audio tracks here — ZERO CPU PIP video overhead!
                 # ----------------------------------------------------------
                 for idx_p, pip in enumerate(pip_items):
                     p = asset_paths[str(pip["assetKey"])]
@@ -3858,7 +4336,45 @@ def burn_manifest(
                     end_s = duration_sec if bool(pip.get("isVisibleAlways", True)) else min(duration_sec, max(start_s + 0.1, float(pip.get("endSeconds") or duration_sec)))
                     pip_span = max(0.1, end_s - start_s)
 
-                    in_args = ["-thread_queue_size", "64"]
+                    vol = float(pip.get("volume") if pip.get("volume") is not None else 0.0)
+                    muted = bool(pip.get("isMuted", vol <= 0.001))
+                    need_pip_audio = (not skip_audio) and (not muted) and vol > 0.01 and _has_audio_stream(p, ffprobe_bin)
+
+                    if skip_pip_video:
+                        if need_pip_audio:
+                            use_p = p
+                            if loop_p:
+                                use_p, _ = _prepare_trimmed_loop_source(p, trim_s, trim_e, work_dir, f"pip_{idx_p}", ffmpeg_bin, ffprobe_bin, nvdec_ok)
+                            in_a = ["-thread_queue_size", "64"] + (["-stream_loop", "-1"] if loop_p else [])
+                            if not loop_p and trim_s > 0.01:
+                                in_a.extend(["-ss", f"{trim_s:.3f}"])
+                            if not loop_p and trim_e > trim_s:
+                                in_a.extend(["-t", f"{(trim_e - trim_s) + 0.15:.3f}"])
+                            in_a.extend(["-i", use_p])
+                            ii_pa = add_in(in_a)
+                            delay_ms = max(0, int(round(start_s * 1000)))
+                            a_chain = [
+                                f"atrim=duration={pip_span * spd:.3f}",
+                                "asetpts=PTS-STARTPTS",
+                                _atempo_chain(spd),
+                                f"volume={vol:.3f}",
+                            ]
+                            p_af_in = _clamp(float(pip.get("audioFadeInSeconds") or 0.0), 0.0, 5.0)
+                            p_af_out = _clamp(float(pip.get("audioFadeOutSeconds") or 0.0), 0.0, 5.0)
+                            if p_af_in > 0.05:
+                                a_chain.append(f"afade=t=in:st=0:d={p_af_in:.2f}")
+                            if p_af_out > 0.05 and pip_span > p_af_out:
+                                a_chain.append(f"afade=t=out:st={max(0.0, pip_span - p_af_out):.2f}:d={p_af_out:.2f}")
+                            a_chain.append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
+                            if delay_ms > 0:
+                                a_chain.append(f"adelay={delay_ms}:all=1")
+                            albl = f"pipa{idx_p}"
+                            filter_parts_loc.append(f"[{ii_pa}:a]{','.join(a_chain)}[{albl}]")
+                            audio_labels_loc.append(f"[{albl}]")
+                        continue
+
+                    dec_hw = _nvdec_input_args(p, ffprobe_bin, eff_nvdec)
+                    in_args = ["-thread_queue_size", "64", *dec_hw]
                     if loop_p:
                         in_args.extend(["-stream_loop", "-1"])
                     if trim_s > 0.01:
@@ -3876,11 +4392,9 @@ def burn_manifest(
                     needs_alpha = ck_on or op < 0.99 or abs(rot_deg) > 0.1
 
                     p_filters: List[str] = []
-                    # Drop excess FPS & apply speed FIRST before crop/scale/color/colorkey/rotate (~2.5x faster CPU!)
                     if abs(spd - 1.0) > 0.01:
                         p_filters.append(f"setpts=PTS/{spd:.5f}")
                     p_filters.append(f"fps={fps}")
-                    # Strictly finite trim so `-stream_loop -1` ALWAYS closes cleanly at end_s (ZERO hang!)
                     p_filters.append(f"trim=duration={pip_span:.3f},setpts=PTS-STARTPTS")
 
                     cl = _clamp(float(pip.get("cropLeft") or 0.0), 0.0, 0.95)
@@ -3927,9 +4441,7 @@ def burn_manifest(
                     )
                     cur_v_loc = next_v
 
-                    vol = float(pip.get("volume") if pip.get("volume") is not None else 0.0)
-                    muted = bool(pip.get("isMuted", vol <= 0.001))
-                    if (not skip_audio) and (not muted) and vol > 0.01 and _has_audio_stream(p, ffprobe_bin):
+                    if need_pip_audio:
                         delay_ms = max(0, int(round(start_s * 1000)))
                         a_chain = [
                             f"atrim=duration={pip_span * spd:.3f}",
@@ -3943,8 +4455,9 @@ def burn_manifest(
                             a_chain.append(f"afade=t=in:st=0:d={p_af_in:.2f}")
                         if p_af_out > 0.05 and pip_span > p_af_out:
                             a_chain.append(f"afade=t=out:st={max(0.0, pip_span - p_af_out):.2f}:d={p_af_out:.2f}")
+                        a_chain.append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
                         if delay_ms > 0:
-                            a_chain.append(f"adelay={delay_ms}|{delay_ms}")
+                            a_chain.append(f"adelay={delay_ms}:all=1")
                         albl = f"pipa{idx_p}"
                         filter_parts_loc.append(f"[{ii}:a]{','.join(a_chain)}[{albl}]")
                         audio_labels_loc.append(f"[{albl}]")
@@ -3967,15 +4480,25 @@ def burn_manifest(
                         seg_dur = max(0.2, (trim_e - trim_s) / spd) if trim_e > trim_s else duration_sec / max(1, len(valid_bg_segs))
                         if len(valid_bg_segs) == 1 and loop_v:
                             seg_dur = duration_sec
-                        in_args = (["-stream_loop", "-1"] if loop_v else [])
-                        if trim_s > 0.01:
+                        use_p = p
+                        if loop_v:
+                            use_p, _ = _prepare_trimmed_loop_source(p, trim_s, trim_e, work_dir, f"bg_{idx_s}", ffmpeg_bin, ffprobe_bin, nvdec_ok)
+                        in_args = ["-thread_queue_size", "64"] + (["-stream_loop", "-1"] if loop_v else [])
+                        if not loop_v and trim_s > 0.01:
                             in_args.extend(["-ss", f"{trim_s:.3f}"])
-                        if trim_e > trim_s and not loop_v:
-                            in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
-                        in_args.extend(["-i", p])
+                        if not loop_v and trim_e > trim_s:
+                            in_args.extend(["-t", f"{trim_e - trim_s + 0.15:.3f}"])
+                        in_args.extend(["-i", use_p])
                         ii = add_in(in_args)
                         tl_start_ms = int(round(tl_start_s * 1000))
-                        a_chain = [f"atrim=duration={seg_dur * spd:.3f}", "asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}", "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"]
+                        a_chain = [f"atrim=duration={seg_dur * spd:.3f}", "asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
+                        fi_s = _seconds_from_spec(seg, "fadeInUs", "fadeInMs", "fadeInSeconds", 0.0)
+                        fo_s = _seconds_from_spec(seg, "fadeOutUs", "fadeOutMs", "fadeOutSeconds", 0.0)
+                        if fi_s > 0.05:
+                            a_chain.append(f"afade=t=in:st=0:d={fi_s:.2f}")
+                        if fo_s > 0.05 and seg_dur > fo_s:
+                            a_chain.append(f"afade=t=out:st={max(0.0, seg_dur - fo_s):.2f}:d={fo_s:.2f}")
+                        a_chain.append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
                         if tl_start_ms > 0:
                             a_chain.append(f"adelay={tl_start_ms}:all=1")
                         a_lbl = f"bga{idx_s}"
@@ -4001,12 +4524,15 @@ def burn_manifest(
                         probed_c = _probe_duration(p, ffprobe_bin)
                         trim_e = max(trim_s + 0.2, probed_c if probed_c > trim_s + 0.2 else trim_s + 5.0)
                     clip_dur = min(duration_sec - tl_start_s, max(0.1, (trim_e - trim_s) / spd))
+                    use_p = p
+                    if loop_c:
+                        use_p, _ = _prepare_trimmed_loop_source(p, trim_s, trim_e, work_dir, f"cl_{idx_c}", ffmpeg_bin, ffprobe_bin, nvdec_ok)
                     in_args = ["-thread_queue_size", "64"] + (["-stream_loop", "-1"] if loop_c else [])
-                    if trim_s > 0.01:
+                    if not loop_c and trim_s > 0.01:
                         in_args.extend(["-ss", f"{trim_s:.3f}"])
-                    if trim_e > trim_s and not loop_c:
+                    if not loop_c and trim_e > trim_s:
                         in_args.extend(["-t", f"{(trim_e - trim_s) + 0.15:.3f}"])
-                    in_args.extend(["-i", p])
+                    in_args.extend(["-i", use_p])
                     ii = add_in(in_args)
                     tl_start_ms = int(round(tl_start_s * 1000))
                     a_chain = [f"atrim=duration={clip_dur * spd:.3f}", "asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
@@ -4034,16 +4560,29 @@ def burn_manifest(
                     spd = _clamp(float(pip.get("speed") or 1.0), 0.25, 4.0)
                     loop_p = bool(pip.get("isLooping") if pip.get("isLooping") is not None else pip.get("loopVideo", True))
                     start_s = 0.0 if bool(pip.get("isVisibleAlways", True)) else max(0.0, float(pip.get("startSeconds") or 0.0))
-                    end_s = duration_sec if bool(pip.get("isVisibleAlways", True)) else max(start_s + 0.1, float(pip.get("endSeconds") or duration_sec))
-                    in_args = (["-stream_loop", "-1"] if loop_p else [])
-                    if trim_s > 0.01:
+                    if start_s >= duration_sec - 0.05:
+                        continue
+                    end_s = duration_sec if bool(pip.get("isVisibleAlways", True)) else min(duration_sec, max(start_s + 0.1, float(pip.get("endSeconds") or duration_sec)))
+                    pip_span = max(0.1, end_s - start_s)
+                    use_p = p
+                    if loop_p:
+                        use_p, _ = _prepare_trimmed_loop_source(p, trim_s, trim_e, work_dir, f"pip_{idx_p}", ffmpeg_bin, ffprobe_bin, nvdec_ok)
+                    in_args = ["-thread_queue_size", "64"] + (["-stream_loop", "-1"] if loop_p else [])
+                    if not loop_p and trim_s > 0.01:
                         in_args.extend(["-ss", f"{trim_s:.3f}"])
-                    if trim_e > trim_s and not loop_p:
-                        in_args.extend(["-t", f"{trim_e - trim_s:.3f}"])
-                    in_args.extend(["-i", p])
+                    if not loop_p and trim_e > trim_s:
+                        in_args.extend(["-t", f"{(trim_e - trim_s) + 0.15:.3f}"])
+                    in_args.extend(["-i", use_p])
                     ii = add_in(in_args)
                     delay_ms = max(0, int(round(start_s * 1000)))
-                    a_chain = [f"atrim=duration={max(0.1, (end_s - start_s) * spd):.3f}", "asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}", "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"]
+                    a_chain = [f"atrim=duration={pip_span * spd:.3f}", "asetpts=PTS-STARTPTS", _atempo_chain(spd), f"volume={vol:.3f}"]
+                    p_af_in = _clamp(float(pip.get("audioFadeInSeconds") or 0.0), 0.0, 5.0)
+                    p_af_out = _clamp(float(pip.get("audioFadeOutSeconds") or 0.0), 0.0, 5.0)
+                    if p_af_in > 0.05:
+                        a_chain.append(f"afade=t=in:st=0:d={p_af_in:.2f}")
+                    if p_af_out > 0.05 and pip_span > p_af_out:
+                        a_chain.append(f"afade=t=out:st={max(0.0, pip_span - p_af_out):.2f}:d={p_af_out:.2f}")
+                    a_chain.append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
                     if delay_ms > 0:
                         a_chain.append(f"adelay={delay_ms}:all=1")
                     albl = f"pipa{idx_p}"
@@ -4230,7 +4769,7 @@ def burn_manifest(
             if any(isinstance(s, dict) and s.get("isVisible", True) for s in (scene_spec.get("overlayShapes") or [])):
                 return True
             if any(
-                isinstance(m, dict) and m.get("isVisible", True) and str(m.get("mediaType") or "image").lower() != "video"
+                isinstance(m, dict) and m.get("isVisible", True) and (pip_in_flutter or str(m.get("mediaType") or "image").lower() != "video")
                 for m in (scene_spec.get("overlayMediaItems") or [])
             ):
                 return True
@@ -4253,6 +4792,8 @@ def burn_manifest(
             base_web_manifest["durationMs"] = int(round(duration_sec * 1000))
             base_web_manifest["webRenderFps"] = fps
             base_web_manifest["webRenderWidth"] = planned_web_w
+            if pip_frame_packs:
+                base_web_manifest["pipFramePacks"] = pip_frame_packs
 
             flutter_assets = _prepare_optimized_flutter_assets(
                 asset_paths=asset_paths,
@@ -4277,7 +4818,7 @@ def burn_manifest(
                 apply_dim_in_gl = (not valid_bg_segs) and (
                     (not has_base_video) or mode == "audio_video_bg" or turbo_bg_eval.has_dynamic_shader_or_grade
                 )
-                apply_anim_in_gl = (not has_base_video) and (not pip_items) and bool(image_paths)
+                apply_anim_in_gl = (not has_base_video) and ((not pip_items) or pip_in_flutter) and bool(image_paths)
                 if not gpu_assets_cache["fx_bin"]:
                     gpu_assets_cache["fx_bin"] = _write_gpu_fx_frames_bin(
                         out_path=os.path.join(work_dir, "gpu_fx_frames.bin"),
@@ -4324,6 +4865,7 @@ def burn_manifest(
                         skip_color_grade=True,
                         skip_video_dim=apply_dim_in_gl,
                         skip_audio=True,
+                        skip_pip_video=bool(pip_frame_packs),
                     )
                     gpu_assets_cache["dec_cmd_base"] = [
                         ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "warning",
@@ -4339,6 +4881,7 @@ def burn_manifest(
             def _run_flutter_pass(
                 force_disable_cuda_ovl: bool,
                 force_disable_direct: bool = False,
+                force_disable_nvdec: bool = False,
             ) -> Dict[str, Any]:
                 pass_seq[0] += 1
                 this_pass_id = pass_seq[0]
@@ -4365,7 +4908,7 @@ def burn_manifest(
                     pass_direct_fx_bin = gpu_assets_cache["fx_bin"]
                     pass_direct_slide_count = gpu_assets_cache["slide_count"]
                 elif eff_use_gpu_shader_pipe:
-                    is_slide_bg = (not has_base_video) and (not pip_items)
+                    is_slide_bg = (not has_base_video) and ((not pip_items) or pip_in_flutter)
                     _ensure_gpu_fx_and_slides(need_slides=is_slide_bg, need_video_dec=(not is_slide_bg))
 
                 if eff_direct_nv12:
@@ -4373,6 +4916,9 @@ def burn_manifest(
                     ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
                         skip_video_base=True,
                         render_bg_in_overlay=False,
+                        include_video_audio_tracks=bool(pip_frame_packs),
+                        skip_pip_video=bool(pip_frame_packs),
+                        allow_nvdec=(not force_disable_nvdec),
                     )
                     pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
                 elif eff_use_gpu_shader_pipe:
@@ -4381,6 +4927,8 @@ def burn_manifest(
                         skip_video_base=True,
                         render_bg_in_overlay=False,
                         include_video_audio_tracks=True,
+                        skip_pip_video=bool(pip_frame_packs),
+                        allow_nvdec=(not force_disable_nvdec),
                     )
                     ff_in = list(ff_in_audio)
                     f_parts = [
@@ -4393,6 +4941,9 @@ def burn_manifest(
                     ff_in, f_parts, a_labels, cur_v_base, _ = _build_base_graph(
                         skip_video_base=eff_render_bg_in_flutter,
                         render_bg_in_overlay=eff_render_bg_in_flutter,
+                        include_video_audio_tracks=bool(eff_render_bg_in_flutter and pip_frame_packs),
+                        skip_pip_video=bool(pip_frame_packs),
+                        allow_nvdec=(not force_disable_nvdec),
                     )
                     pipe_input_idx = sum(1 for tok in ff_in if tok == "-i")
 
@@ -4491,7 +5042,7 @@ def burn_manifest(
                                 if gpu_shader_allow_sw:
                                     shader_cmd.append("--allow-sw-gpu")
 
-                                if gpu_assets_cache["slides_txt"] and (not has_base_video) and (not pip_items):
+                                if gpu_assets_cache["slides_txt"] and (not has_base_video) and ((not pip_items) or pip_in_flutter):
                                     shader_cmd.append(f"--bg-slides={gpu_assets_cache['slides_txt']}")
                                 elif gpu_assets_cache["dec_cmd_base"] is not None:
                                     bg_in_fifo = os.path.join(work_dir, f"gpu_bg_in_{this_pass_id}.rgba")
@@ -4798,7 +5349,11 @@ def burn_manifest(
                             flush=True,
                         )
                         try:
-                            fw_stats = _run_flutter_pass(force_disable_cuda_ovl=False, force_disable_direct=True)
+                            fw_stats = _run_flutter_pass(
+                                force_disable_cuda_ovl=False,
+                                force_disable_direct=True,
+                                force_disable_nvdec=True,
+                            )
                         except Exception as second_err:
                             if (
                                 getattr(second_err, "used_cuda_overlay", False)
@@ -4809,7 +5364,11 @@ def burn_manifest(
                                     f"retrying {engine_label} with standard CPU overlay + {encoder}...",
                                     flush=True,
                                 )
-                                fw_stats = _run_flutter_pass(force_disable_cuda_ovl=True, force_disable_direct=True)
+                                fw_stats = _run_flutter_pass(
+                                    force_disable_cuda_ovl=True,
+                                    force_disable_direct=True,
+                                    force_disable_nvdec=True,
+                                )
                             else:
                                 raise
                     elif getattr(first_err, "used_cuda_overlay", False):
@@ -4818,7 +5377,11 @@ def burn_manifest(
                             f"retrying {engine_label} with standard CPU overlay + {encoder}...",
                             flush=True,
                         )
-                        fw_stats = _run_flutter_pass(force_disable_cuda_ovl=True, force_disable_direct=True)
+                        fw_stats = _run_flutter_pass(
+                            force_disable_cuda_ovl=True,
+                            force_disable_direct=True,
+                            force_disable_nvdec=True,
+                        )
                     else:
                         raise
 
