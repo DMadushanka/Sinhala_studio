@@ -927,6 +927,8 @@ def stream_flutter_native_frames(
         "frame_w": fallback_out_w if use_direct_capture else 0,
         "frame_h": fallback_out_h if use_direct_capture else 0,
         "last_activity": time.time(),
+        "writer_busy_since": 0.0,
+        "writer_frame_idx": -1,
         "error": None,
         "total_frames": expected_total,
     }
@@ -939,6 +941,9 @@ def stream_flutter_native_frames(
                 write_q.task_done()
                 break
             fidx, fw, fh, data, ack_cb = item
+            with cond:
+                state["writer_busy_since"] = time.time()
+                state["writer_frame_idx"] = fidx
             try:
                 on_frame(fidx, fw, fh, data)
             except Exception as exc:
@@ -948,6 +953,9 @@ def stream_flutter_native_frames(
                     done_event.set()
                     cond.notify_all()
             finally:
+                with cond:
+                    state["writer_busy_since"] = 0.0
+                    state["last_activity"] = time.time()
                 if ack_cb is not None:
                     try:
                         ack_cb()
@@ -1401,6 +1409,8 @@ def stream_flutter_native_frames(
                 raise RuntimeError("Job cancelled by user.")
             with cond:
                 last_act = state["last_activity"]
+                writer_busy_since = float(state.get("writer_busy_since") or 0.0)
+                writer_fidx = int(state.get("writer_frame_idx") or -1)
                 got_any = (
                     state["frames_received"] > 0
                     or state["frames_empty"] > 0
@@ -1414,7 +1424,11 @@ def stream_flutter_native_frames(
             if not got_any and (now - t_start) > startup_timeout_sec:
                 tail = " | ".join(stderr_lines[-5:])[-300:]
                 raise RuntimeError(f"Native Skia worker did not emit frame 0 within {int(startup_timeout_sec)}s. {tail}")
-            if got_any and (now - last_act) > 45.0:
+            if writer_busy_since > 0.0 and (now - writer_busy_since) > 90.0:
+                raise RuntimeError(
+                    f"FFmpeg video pipe stalled for >90s at frame {writer_fidx} (multi-video decode/mux backpressure)."
+                )
+            if got_any and writer_busy_since <= 0.0 and (now - last_act) > 45.0:
                 raise RuntimeError("Native Skia worker stalled for >45s between frames.")
             if done_cnt < workers and all(p.poll() is not None for p in procs):
                 time.sleep(0.2)
